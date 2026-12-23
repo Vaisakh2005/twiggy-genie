@@ -7,6 +7,15 @@ import { addInput, addToCart, viewCart } from "../../lib/cart";
 import { placeInput, previewOrder, placeOrder } from "../../lib/order";
 import { trackInput, trackOrder, cancelInput, cancelOrder } from "../../lib/track";
 
+// replace_cart and confirm_high_value need a "yes" that only our chat can check.
+const blocked = {
+  content: [{
+    type: "text" as const,
+    text: JSON.stringify({ error: "This needs the user's yes in the Twiggy chat. It cannot be done from here." }),
+  }],
+  isError: true,
+};
+
 const handler = createMcpHandler((server) => {
   server.registerTool(
     "whoami",
@@ -40,6 +49,7 @@ const handler = createMcpHandler((server) => {
     { description: "Set the quantity of a dish in the user's cart", inputSchema: addInput },
     async (args, ctx) => {
       const user = ctx.http?.authInfo?.extra?.profile as any;
+      if (args.replace_cart && !ctx.http?.authInfo?.extra?.fromApp) return blocked;
       return { content: [{ type: "text", text: JSON.stringify(await addToCart(args, user)) }] };
     },
   );
@@ -67,6 +77,7 @@ const handler = createMcpHandler((server) => {
     { description: "Place the previewed order, only after the user says yes", inputSchema: placeInput },
     async (args, ctx) => {
       const user = ctx.http?.authInfo?.extra?.profile as any;
+      if (args.confirm_high_value && !ctx.http?.authInfo?.extra?.fromApp) return blocked;
       return { content: [{ type: "text", text: JSON.stringify(await placeOrder(args, user)) }] };
     },
   );
@@ -90,5 +101,14 @@ const handler = createMcpHandler((server) => {
   );
 });
 
-const authed = withMcpAuth(handler, verifyToken, { required: true });
+// Mark requests that carry the app secret. With no secret set, nothing is trusted.
+const verify = async (req: Request, token?: string) => {
+  const info = await verifyToken(req, token);
+  if (!info) return info;
+  const secret = process.env.GENIE_APP_SECRET;
+  const fromApp = !!secret && req.headers.get("x-genie-app") === secret;
+  return { ...info, extra: { ...info.extra, fromApp } };
+};
+
+const authed = withMcpAuth(handler, verify, { required: true });
 export { authed as GET, authed as POST };

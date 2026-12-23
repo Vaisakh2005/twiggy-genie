@@ -93,6 +93,8 @@ async function mcp(url: string, token: string, method: string, params: unknown) 
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
       Authorization: `Bearer ${token}`,
+      // Proves the call comes from our chat, which asks the user before risky actions.
+      "x-genie-app": process.env.GENIE_APP_SECRET ?? "",
     },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
   });
@@ -122,21 +124,33 @@ async function callTool(url: string, token: string, name: string, args: unknown,
 }
 
 async function gemini(contents: any[], functionDeclarations: unknown[]) {
-  const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": process.env.GEMINI_API_KEY! },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: SYSTEM }] },
-        contents,
-        tools: [{ functionDeclarations }],
-      }),
-    },
-  );
-  if (res.status === 429) throw new Error("Gemini rate limit reached. Wait a minute and try again.");
-  if (!res.ok) throw new Error(`Gemini failed (${res.status}): ${(await res.text()).slice(0, 300)}`);
-  return res.json();
+  const fallback = process.env.GEMINI_FALLBACK_MODEL ?? "gemini-3.1-flash-lite";
+  const body = JSON.stringify({
+    systemInstruction: { parts: [{ text: SYSTEM }] },
+    contents,
+    tools: [{ functionDeclarations }],
+  });
+  let failure = "";
+  // Main model twice, then the fallback model once.
+  for (const [i, model] of [MODEL, MODEL, fallback].entries()) {
+    if (i) await new Promise((r) => setTimeout(r, 1000));
+    const res = await fetch(
+      "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": process.env.GEMINI_API_KEY! },
+        body,
+      },
+    );
+    if (res.ok) return res.json();
+    failure = "Gemini failed (" + res.status + ", " + model + "): " + (await res.text()).slice(0, 300);
+    console.warn(failure);
+    if (![429, 500, 503].includes(res.status)) break;
+  }
+  if (failure.startsWith("Gemini failed (429")) {
+    throw new Error("Gemini rate limit reached. Wait a minute and try again.");
+  }
+  throw new Error(failure);
 }
 
 export async function runGenie(opts: { url: string; token: string; message: string; state?: unknown }) {

@@ -14,6 +14,7 @@ export async function POST(req: Request) {
     const url = new URL("/mcp", req.url).toString();
     return Response.json(await runGenie({ url, token, message, state: body.state }));
   } catch (e) {
+    console.error(e);
     return Response.json({ error: e instanceof Error ? e.message : "Chat failed" }, { status: 502 });
   }
 }
