@@ -26,7 +26,7 @@ export function isOpenNow(hours: string) {
 }
 
 // Used when the user has no saved coordinates (for example, eval users).
-const CITY_CENTRES: Record<string, [number, number]> = {
+export const CITY_CENTRES: Record<string, [number, number]> = {
   bengaluru: [12.9716, 77.5946],
   mumbai: [19.076, 72.8777],
   delhi: [28.6139, 77.209],

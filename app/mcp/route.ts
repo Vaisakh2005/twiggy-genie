@@ -6,6 +6,7 @@ import { menuInput, getMenu } from "../../lib/menu";
 import { addInput, addToCart, viewCart } from "../../lib/cart";
 import { placeInput, previewOrder, placeOrder } from "../../lib/order";
 import { usualOrder } from "../../lib/usual";
+import { suggestInput, suggestFood } from "../../lib/suggest";
 import { trackInput, trackOrder, cancelInput, cancelOrder } from "../../lib/track";
 
 // replace_cart and confirm_high_value need a "yes" that only our chat can check.
@@ -73,6 +74,15 @@ const handler = createMcpHandler((server) => {
     async (args, ctx) => {
       const user = ctx.http?.authInfo?.extra?.profile as any;
       return { content: [{ type: "text", text: JSON.stringify(await usualOrder(user, args.restaurant)) }] };
+    },
+  );
+
+  server.registerTool(
+    "suggest_food",
+    { description: "Suggest safe dishes for the current time and weather", inputSchema: suggestInput },
+    async (args, ctx) => {
+      const user = ctx.http?.authInfo?.extra?.profile as any;
+      return { content: [{ type: "text", text: JSON.stringify(await suggestFood(args, user)) }] };
     },
   );
 

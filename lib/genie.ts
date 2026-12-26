@@ -14,7 +14,24 @@ const LIMIT_SAID = /\b(?:under|below|within|less than|max(?:imum)?|up ?to)\s*(?:
 const LIMIT_HINGLISH = /(\d{2,5})\s*(?:rs\.?|rupees?|rupaye)?\s*(?:ke andh?ar|ke under|se kam|se neeche|ke neeche|tak)\b/i;
 const LIMIT_DROPPED = /\b(no|remove|forget)\b.{0,12}\b(limit|budget)\b/i;
 const USUAL = /\b(usual|same as last time|reorder|repeat (my )?(last )?order|(hamesha|roz) wala|wahi order|(pichla|pichhla|last wala) order)\b/i;
+// Only an open request. "Suggest a dessert" names something, so it goes to the model.
+const ASK_IDEA = /\b(suggest|recommend|surprise me|what (should|can) i (eat|have|order)|what to eat|kya (khau|khaun|khaaun|khaye|khana chahiye))\b/gi;
+const IDEA_FILLER = /\b(me|i|something|anything|some|food|to|eat|for|now|today|tonight|please|can|you|breakfast|lunch|dinner|snack|kuch|karo|kar|do|batao|mujhe|abhi|aaj|main)\b/gi;
+export const openIdea = (message: string) =>
+  message.search(ASK_IDEA) >= 0 &&
+  !message.replace(ASK_IDEA, " ").replace(LIMIT_SAID, " ").replace(LIMIT_HINGLISH, " ").replace(IDEA_FILLER, " ").replace(/\brs\b|[^a-z0-9]/gi, "");
+// A fresh request to browse. A price limit from an earlier request does not apply to it.
+export const newRequest = (message: string) =>
+  /\b(suggest|recommend|surprise|show|find|search|craving|hungry|i want|what|options|dikhao|chahiye|khau|khaun)\b/i.test(message) &&
+  !/\b(cart|status|track|cheaper|more|else|aur)\b/i.test(message);
 const SIZES = /\b(regular|large|small|medium|half|full)\b/gi;
+
+// Words that show the current message is Hinglish. Words that are also English are left out.
+const HINGLISH = /\b(haan|haa|nahi|nahin|hai|hain|mujhe|mera|meri|humko|chahiye|kya|kuch|koi|aur|karo|kardo|karna|dikhao|dikhado|batao|mangao|mangwao|daalo|khana|khaana|meetha|bhook|sasta|wala|wali|andar|andhar|ke|ka|ki|abhi|kahan|kidhar)\b/i;
+const language = (message: string) =>
+  HINGLISH.test(message)
+    ? "The latest user message is Hinglish. Reply in Hinglish (Hindi in English letters)."
+    : "Reply in English only, even if earlier messages or replies were in Hinglish.";
 
 const SYSTEM = `You are Genie, the Twiggy food ordering assistant.
 - Use the tools for every fact about restaurants, dishes, carts and orders. Never invent ids or prices.
@@ -25,13 +42,14 @@ const SYSTEM = `You are Genie, the Twiggy food ordering assistant.
 - Only if differently named dishes could match, list them with their exact menu names and prices and ask which one.
 - Call get_menu before add_to_cart.
 - For desserts, search with query "dessert". For a price limit, set max_price.
+- A price limit applies only to the request it was said in and its follow-ups. A new request without a price has no limit.
 - If that search is empty, do not guess other dish names. Say nothing is available right now.
 - For "spicy", check spice_level in the menu.
 - To order: add_to_cart, then preview_order. You cannot place orders or replace a cart; the app does that after the user replies yes.
 - This is a text chat with no buttons. Never tell the user to tap or click anything.
 - If the user says yes and you have no order result for it, call preview_order again.
 - To cancel: call cancel_order. Never say something was ordered or cancelled unless a tool result says so.
-- The user may write Hinglish (Hindi in English letters). Reply in the same style. Keep dish names exactly as in the menu. Tool arguments stay in English.
+- Keep dish names exactly as in the menu. Tool arguments are always in English.
 - Reply briefly in plain text. Prices are in Rs.`;
 
 type Dish = { id: string; name: string; price: number };
@@ -148,10 +166,10 @@ async function callTool(
   return data;
 }
 
-async function gemini(contents: any[], functionDeclarations: unknown[]) {
+async function gemini(contents: any[], functionDeclarations: unknown[], reply: string) {
   const fallback = process.env.GEMINI_FALLBACK_MODEL ?? "gemini-3.1-flash-lite";
   const body = JSON.stringify({
-    systemInstruction: { parts: [{ text: SYSTEM }] },
+    systemInstruction: { parts: [{ text: SYSTEM + "\n- " + reply }] },
     contents,
     tools: [{ functionDeclarations }],
   });
@@ -192,11 +210,12 @@ export async function runGenie(opts: { url: string; token: string; message: stri
   state.pending = null; // a pending action lasts for one reply only
   state.contents.push({ role: "user", parts: [{ text: message }] });
 
-  if (LIMIT_DROPPED.test(message) || /\b(limit|budget)\b.{0,8}\bhata/i.test(message)) delete state.maxTotal;
-  else {
-    const said = message.match(LIMIT_SAID) ?? message.match(LIMIT_HINGLISH);
-    if (said) state.maxTotal = Number(said[1]);
-  }
+  const said = message.match(LIMIT_SAID) ?? message.match(LIMIT_HINGLISH);
+  let dropped: number | undefined; // the old limit, if this message ends it
+  if (LIMIT_DROPPED.test(message) || /\b(limit|budget)\b.{0,8}\bhata/i.test(message) || (!said && (newRequest(message) || USUAL.test(message)))) {
+    dropped = state.maxTotal;
+    delete state.maxTotal;
+  } else if (said) state.maxTotal = Number(said[1]);
   const limit = state.maxTotal ?? Infinity;
   const affordable = (dishes: Dish[]) => dishes.filter((d) => d.price <= limit);
   // Stops an over-limit dish before it reaches the cart.
@@ -337,6 +356,7 @@ export async function runGenie(opts: { url: string; token: string; message: stri
     }
     const args = high ? { ...pending.args, confirm_high_value: true } : pending.args;
     const r = await run("place_order", args);
+    if (!r.error) delete state.maxTotal;
     return say(
       r.error
         ? `Could not place the order: ${r.error}`
@@ -346,6 +366,17 @@ export async function runGenie(opts: { url: string; token: string; message: stri
 
   if (USUAL.test(message) && !NEGATIVE.test(message) && !/\b(track|status|kahan|kidhar)\b/i.test(message)) {
     return say(await orderUsual(false, namedPlace(message)));
+  }
+
+  if (openIdea(message)) {
+    const meal = message.match(/\b(breakfast|lunch|dinner|snack)\b/i)?.[1].toLowerCase();
+    const max_price = Number.isFinite(limit) ? limit : undefined;
+    const r = await run("suggest_food", { ...(meal && { meal }), ...(max_price && { max_price }) });
+    if (r.error) return say(r.error);
+    const sky = r.weather ? `, ${r.weather.temp}°C${r.weather.raining ? " and raining" : ""}` : "";
+    if (!r.picks.length) return say("I found nothing open right now that suits your profile and price limit.");
+    const lines = r.picks.map((p: any, i: number) => `${i + 1}. ${p.dish} from ${p.restaurant} - Rs ${p.price}, about ${p.eta_minutes} min`);
+    return say(`Ideas for ${r.meal}${sky}:\n${lines.join("\n")}\nTo order, say "add <dish> from <restaurant>".`);
   }
 
   const declarations = tools
@@ -360,7 +391,7 @@ export async function runGenie(opts: { url: string; token: string; message: stri
     });
 
   while (modelCalls < 6) {
-    const out = await gemini(state.contents, declarations);
+    const out = await gemini(state.contents, declarations, language(message));
     modelCalls++;
     tokens += out.usageMetadata?.totalTokenCount ?? 0;
     const content = out.candidates?.[0]?.content;
@@ -419,8 +450,10 @@ export async function runGenie(opts: { url: string; token: string; message: stri
           question = askReplace(result, args);
         }
       } else {
-        result = await run(call.name, call.args ?? {});
-        const a: any = call.args ?? {};
+        const a: any = { ...call.args };
+        // The model may repeat the old limit from the chat history.
+        if (dropped !== undefined && a.max_price === dropped) delete a.max_price;
+        result = await run(call.name, a);
         const dessertSearch = call.name === "search_restaurants" && /^\s*(desserts?|sweets?)\s*$/i.test(a.query ?? "");
         const otherFilters = a.cuisine || a.min_rating || a.max_price_band || a.max_eta_minutes;
         if (dessertSearch && !otherFilters && Array.isArray(result)) {
