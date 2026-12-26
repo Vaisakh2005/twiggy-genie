@@ -1,6 +1,7 @@
 import { createMcpHandler, withMcpAuth } from "mcp-handler";
 import { z } from "zod";
 import { verifyToken } from "../../lib/auth";
+import { ALLERGENS } from "../../lib/allergy";
 import { searchInput, searchRestaurants } from "../../lib/search";
 import { menuInput, getMenu } from "../../lib/menu";
 import { addInput, addToCart, viewCart } from "../../lib/cart";
@@ -130,7 +131,11 @@ const verify = async (req: Request, token?: string) => {
   if (!info) return info;
   const secret = process.env.GENIE_APP_SECRET;
   const fromApp = !!secret && req.headers.get("x-genie-app") === secret;
-  return { ...info, extra: { ...info.extra, fromApp } };
+  // Allergies said in the chat are added to the profile for this call only.
+  const said = (req.headers.get("x-genie-allergens") ?? "").split(",").filter((a) => ALLERGENS.includes(a));
+  const profile = info.extra.profile as any;
+  const allergens = [...new Set([...profile.allergens, ...said])];
+  return { ...info, extra: { ...info.extra, profile: { ...profile, allergens }, fromApp } };
 };
 
 const authed = withMcpAuth(handler, verify, { required: true });

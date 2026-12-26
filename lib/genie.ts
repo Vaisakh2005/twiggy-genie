@@ -1,11 +1,22 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { namedPlace } from "./usual";
+import { saidAllergens } from "./allergy";
 
 const MODEL = process.env.GEMINI_MODEL ?? "gemini-3.5-flash-lite";
 const HIGH_VALUE = 2000;
 const YES = /^\s*(yes|yes please|yes,? (place|confirm|cancel|replace)( it| the order| my order| the cart| my cart)?|confirm|confirmed)\s*[.!]*\s*$/i;
 // Hinglish yes. The whole message must be the yes, so "haan but remove one" does not count.
 const HAAN = /^\s*(ha|haa|haan|han)( ?ji)?(,? (kar ?do|kar ?dijiye|order (kar ?do|kar ?dijiye|place kar ?do)|place kar ?do|confirm( kar ?do)?|cancel kar ?do|replace kar ?do))?\s*[.!]*\s*$/i;
+// "Add it" accepts Genie's last suggestion. "You choose" leaves the pick to Genie.
+const ADD_IT = /^\s*(?:(?:yes|ok|okay)[, ]+)?(?:please )?(?:add|order) (?:it|that|this|that one|this one)(?: to (?:the |my )?cart)?(?: please)?\s*[.!]*\s*$/i;
+const YOU_CHOOSE = /\b(?:(?:whichever|whatever) you (?:think|feel|like|want)|you (?:choose|pick|decide)|(?:add|order) (?:the best(?: one)?|your (?:pick|suggestion|choice)))\b/i;
+// A question about which is best gets an answer, and never adds anything by itself.
+const ASKS_PICK = /\b(suggest|recommend|best|better)\b/i;
+const asksPick = (message: string) =>
+  ASKS_PICK.test(message) && !YOU_CHOOSE.test(message) && !/\b(add|order)\b/i.test(message);
+const topRated = (options: Dish[]) => [...options].sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0))[0];
+const suggestText = (d: Dish) =>
+  `I suggest ${d.name} for Rs ${d.price}${d.rating ? `, rated ${d.rating}` : ""}. Say "add it" to add it, or name another.`;
 // A plain no to a pending question is answered by the server, so the model cannot claim a cancellation.
 const NO = /^\s*(no|nope|no thanks|nahi|nahin|nahi chahiye|mat karo|rehne do|cancel)\s*[.!]*\s*$/i;
 const NEGATIVE = /\b(no|not|don'?t|cancel|nahi|nahin|mat)\b/i;
@@ -50,21 +61,23 @@ const SYSTEM = `You are Genie, the Twiggy food ordering assistant.
 - If the user says yes and you have no order result for it, call preview_order again.
 - To cancel: call cancel_order. Never say something was ordered or cancelled unless a tool result says so.
 - Keep dish names exactly as in the menu. Tool arguments are always in English.
-- Reply briefly in plain text. Prices are in Rs.`;
+- Reply briefly in plain text, with no markdown symbols. Prices are in Rs.`;
 
-type Dish = { id: string; name: string; price: number };
+type Dish = { id: string; name: string; price: number; rating?: number };
 type Args = Record<string, unknown>;
 type Pending =
   | { kind: "place"; args: Args; total: number; askedTwice: boolean }
   | { kind: "cancel"; args: Args }
   | { kind: "replace"; args: Args }
   | { kind: "usual"; restaurant: string }
-  | { kind: "choose"; args: Args; options: Dish[] };
-type State = { user: string; contents: any[]; pending: Pending | null; menus: Record<string, Dish[]>; maxTotal?: number; noDessert?: boolean };
+  | { kind: "choose"; args: Args; options: Dish[]; suggested?: string };
+type State = { user: string; contents: any[]; pending: Pending | null; menus: Record<string, Dish[]>; maxTotal?: number; noDessert?: boolean; allergens?: string[] };
 export type Trace = { tool: string; args: unknown; result: unknown; ms: number };
 export type Step =
   | { type: "start"; id: number; tool: string; args: unknown }
-  | { type: "end"; id: number; ok: boolean; ms: number; result: string };
+  | { type: "end"; id: number; ok: boolean; ms: number; result: string }
+  | { type: "delta"; text: string }
+  | { type: "reset" }; // drop the text streamed so far
 
 const sign = (s: string) =>
   createHmac("sha256", process.env.GEMINI_API_KEY!).update(s).digest("base64url");
@@ -122,7 +135,7 @@ function orderText(cart: any) {
   return `${cart.restaurant_name}\n${lines.join("\n")}\nTotal Rs ${cart.total}${budget}`;
 }
 
-async function mcp(url: string, token: string, method: string, params: unknown) {
+async function mcp(url: string, token: string, method: string, params: unknown, allergens: string[] = []) {
   const res = await fetch(url, {
     method: "POST",
     headers: {
@@ -131,6 +144,7 @@ async function mcp(url: string, token: string, method: string, params: unknown) 
       Authorization: `Bearer ${token}`,
       // Proves the call comes from our chat, which asks the user before risky actions.
       "x-genie-app": process.env.GENIE_APP_SECRET ?? "",
+      "x-genie-allergens": allergens.join(","),
     },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
   });
@@ -147,11 +161,12 @@ async function mcp(url: string, token: string, method: string, params: unknown) 
 
 async function callTool(
   url: string, token: string, name: string, args: unknown, trace: Trace[], onStep?: (s: Step) => void,
+  allergens?: string[],
 ) {
   const id = trace.length;
   const start = Date.now();
   onStep?.({ type: "start", id, tool: name, args });
-  const r = await mcp(url, token, "tools/call", { name, arguments: args });
+  const r = await mcp(url, token, "tools/call", { name, arguments: args }, allergens);
   const text = r?.content?.[0]?.text ?? "";
   let data: any;
   try {
@@ -166,7 +181,39 @@ async function callTool(
   return data;
 }
 
-async function gemini(contents: any[], functionDeclarations: unknown[], reply: string) {
+// Reads Gemini's event stream, passes text on as it arrives and rebuilds one normal response.
+async function readStream(res: Response, onText: (text: string) => void) {
+  const parts: any[] = [];
+  let usageMetadata: any;
+  let finished = false;
+  let buffer = "";
+  const take = (line: string) => {
+    if (!line.startsWith("data:")) return;
+    const chunk = JSON.parse(line.slice(5));
+    if (chunk.error) throw new Error(chunk.error.message);
+    usageMetadata = chunk.usageMetadata ?? usageMetadata;
+    finished ||= !!chunk.candidates?.[0]?.finishReason;
+    for (const part of chunk.candidates?.[0]?.content?.parts ?? []) {
+      parts.push(part); // kept unchanged, so thought signatures are preserved
+      if (part.text && !part.thought) onText(part.text);
+    }
+  };
+  const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    const lines = (buffer + value).split("\n");
+    buffer = lines.pop() ?? "";
+    lines.forEach(take);
+  }
+  take(buffer);
+  if (!finished) throw new Error("the reply was cut off");
+  return { candidates: [{ content: parts.length ? { role: "model", parts } : undefined }], usageMetadata };
+}
+
+async function gemini(
+  contents: any[], functionDeclarations: unknown[], reply: string, onStep?: (s: Step) => void,
+) {
   const fallback = process.env.GEMINI_FALLBACK_MODEL ?? "gemini-3.1-flash-lite";
   const body = JSON.stringify({
     systemInstruction: { parts: [{ text: SYSTEM + "\n- " + reply }] },
@@ -178,14 +225,29 @@ async function gemini(contents: any[], functionDeclarations: unknown[], reply: s
   for (const [i, model] of [MODEL, MODEL, fallback].entries()) {
     if (i) await new Promise((r) => setTimeout(r, 1000));
     const res = await fetch(
-      "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent",
+      "https://generativelanguage.googleapis.com/v1beta/models/" + model +
+        (onStep ? ":streamGenerateContent?alt=sse" : ":generateContent"),
       {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-goog-api-key": process.env.GEMINI_API_KEY! },
         body,
       },
     );
-    if (res.ok) return res.json();
+    if (res.ok) {
+      if (!onStep) return res.json();
+      let sent = false;
+      try {
+        return await readStream(res, (text) => {
+          sent = true;
+          onStep({ type: "delta", text });
+        });
+      } catch (e) {
+        if (sent) onStep({ type: "reset" });
+        failure = "Gemini stream failed (" + model + "): " + (e instanceof Error ? e.message : e);
+        console.warn(failure);
+        continue;
+      }
+    }
     failure = "Gemini failed (" + res.status + ", " + model + "): " + (await res.text()).slice(0, 300);
     console.warn(failure);
     if (![429, 500, 503].includes(res.status)) break;
@@ -209,6 +271,17 @@ export async function runGenie(opts: { url: string; token: string; message: stri
   const pending = state.pending;
   state.pending = null; // a pending action lasts for one reply only
   state.contents.push({ role: "user", parts: [{ text: message }] });
+
+  // Remembered for the rest of this chat, and enforced by the tools.
+  const heard = saidAllergens(message);
+  if (heard.length) {
+    state.allergens = [...new Set([...(state.allergens ?? []), ...heard])];
+    state.menus = {}; // earlier menus were not filtered for this
+  }
+  const who = await mcp(url, token, "tools/call", { name: "whoami", arguments: {} }, state.allergens);
+  const filtered: string[] = JSON.parse(who.content[0].text).allergens ?? [];
+  const safety = `The tools filter out these allergens for this user: ${filtered.join(", ") || "none"}. ` +
+    "Never say food is safe for any other allergy. Say you cannot check it.";
 
   const said = message.match(LIMIT_SAID) ?? message.match(LIMIT_HINGLISH);
   let dropped: number | undefined; // the old limit, if this message ends it
@@ -246,7 +319,7 @@ export async function runGenie(opts: { url: string; token: string; message: stri
     state.contents.push({ role: "model", parts: [{ text: reply }] });
     return done(reply);
   };
-  const run = (name: string, args: unknown) => callTool(url, token, name, args, trace, opts.onStep);
+  const run = (name: string, args: unknown) => callTool(url, token, name, args, trace, opts.onStep, state.allergens);
 
   const placeSchema = tools.find((t: any) => t.name === "place_order")?.inputSchema;
   const idKey =
@@ -307,8 +380,8 @@ export async function runGenie(opts: { url: string; token: string; message: stri
   };
 
   // If the model lists dish variants itself, replace its text with the server's numbered list.
-  const serverList = () => {
-    if (!/\b(add|order|daal|mangao|mangwao)\b/i.test(message) || trace.some((t) => t.tool === "add_to_cart")) return "";
+  const variants = (): Dish[] => {
+    if (!/\b(add|order|daal|mangao|mangwao)\b/i.test(message) || trace.some((t) => t.tool === "add_to_cart")) return [];
     const fetched: any = trace.filter((t) => t.tool === "get_menu").pop()?.result;
     const menu: Dish[] =
       fetched?.dishes ?? (/\b(from|se)\b/i.test(message) ? [] : Object.values(state.menus).pop() ?? []);
@@ -318,7 +391,11 @@ export async function runGenie(opts: { url: string; token: string; message: stri
       .filter((k) => k && said.includes(` ${k} `))
       .sort((a, b) => b.length - a.length)[0];
     const options = affordable(narrow(menu.filter((d) => familyKey(d.name) === key), message));
-    if (options.length < 2) return "";
+    return options.length < 2 ? [] : options;
+  };
+  const serverList = () => {
+    const options = variants();
+    if (!options.length) return "";
     const words: Record<string, number> = { two: 2, three: 3, four: 4, five: 5 };
     const found = message.match(/\b(?:add|order)\s+(\d{1,2}|two|three|four|five)\b/i)?.[1].toLowerCase();
     const quantity = Math.min(20, found ? (words[found] ?? Number(found)) : 1) || 1;
@@ -334,7 +411,19 @@ export async function runGenie(opts: { url: string; token: string; message: stri
   if (pending?.kind === "choose" && !NEGATIVE.test(message)) {
     const number = message.match(/^\s*(?:option\s*|number\s*)?(\d{1,2})\s*[.!]*\s*$/i);
     const picked = number ? pending.options[Number(number[1]) - 1] : undefined;
-    const left = picked ? [picked] : narrow(pending.options, message);
+    if (asksPick(message)) {
+      const options = narrow(pending.options, message);
+      const best = topRated(options);
+      state.pending = { ...pending, suggested: best.id };
+      return say(suggestText(best));
+    }
+    const youChoose = YOU_CHOOSE.test(message);
+    let agreed = YES.test(message) || HAAN.test(message) || ADD_IT.test(message) || youChoose
+      ? pending.options.find((d) => d.id === pending.suggested)
+      : undefined;
+    // Nothing suggested yet: take the highest rated option. It still needs a "yes" to order.
+    if (!agreed && youChoose) agreed = topRated(pending.options);
+    const left = picked ? [picked] : agreed ? [agreed] : narrow(pending.options, message);
     if (left.length === 1) return say(await addThenPreview({ ...pending.args, dish_id: left[0].id }));
     if (left.length < pending.options.length) {
       state.pending = { ...pending, options: left };
@@ -391,7 +480,9 @@ export async function runGenie(opts: { url: string; token: string; message: stri
     });
 
   while (modelCalls < 6) {
-    const out = await gemini(state.contents, declarations, language(message));
+    // Do not stream text that the server's numbered list is going to replace.
+    const onText = variants().length ? undefined : opts.onStep;
+    const out = await gemini(state.contents, declarations, language(message) + "\n- " + safety, onText);
     modelCalls++;
     tokens += out.usageMetadata?.totalTokenCount ?? 0;
     const content = out.candidates?.[0]?.content;
@@ -405,9 +496,16 @@ export async function runGenie(opts: { url: string; token: string; message: stri
         state.contents.pop(); // drop the model's own list
         return say(list);
       }
-      return done(content.parts.filter((p: any) => p.text && !p.thought).map((p: any) => p.text).join(""));
+      const reply = content.parts.filter((p: any) => p.text && !p.thought).map((p: any) => p.text).join("");
+      // A question about the numbered list keeps it open, so "yes" can accept Genie's pick.
+      if (pending?.kind === "choose" && !state.pending && !trace.length && !NEGATIVE.test(message)) {
+        const picks = narrow(pending.options, reply);
+        state.pending = { ...pending, suggested: picks.length === 1 ? picks[0].id : undefined };
+      }
+      return done(reply);
     }
 
+    opts.onStep?.({ type: "reset" }); // text before a tool call is not the final reply
     const parts = [];
     let question = ""; // set by the server; ends the turn
     for (const call of calls) {
@@ -422,6 +520,16 @@ export async function runGenie(opts: { url: string; token: string; message: stri
         result = { status: "waiting for the user to reply yes" };
       } else if (call.name === "add_to_cart" && state.noDessert && !namesDish(call.args?.dish_id)) {
         result = { error: "The user asked for a dessert. Do not add another dish unless they name it." };
+      } else if (call.name === "add_to_cart" && asksPick(message)) {
+        const menu = Object.values(state.menus).find((m) => m.some((d) => d.id === call.args?.dish_id));
+        const dish = menu?.find((d) => d.id === call.args?.dish_id);
+        const options = dish ? affordable(menu!.filter((d) => familyKey(d.name) === familyKey(dish.name))) : [];
+        if (options.length) {
+          const best = topRated(options);
+          state.pending = { kind: "choose", args: { ...call.args, dish_id: best.id }, options, suggested: best.id };
+          question = suggestText(best);
+        }
+        result = { error: "The user only asked for a suggestion. Nothing was added." };
       } else if (call.name === "add_to_cart") {
         const args: Args = { ...call.args };
         delete args.replace_cart; // the model can never replace a cart
@@ -467,7 +575,7 @@ export async function runGenie(opts: { url: string; token: string; message: stri
         }
         if (call.name === "get_menu" && result.dishes) {
           delete state.menus[result.restaurant_id];
-          state.menus[result.restaurant_id] = result.dishes.map(({ id, name, price }: Dish) => ({ id, name, price }));
+          state.menus[result.restaurant_id] = result.dishes.map(({ id, name, price, rating }: Dish) => ({ id, name, price, rating }));
           for (const old of Object.keys(state.menus).slice(0, -3)) delete state.menus[old];
         }
         if (call.name === "preview_order" && !result.error) question = askPlace(result);

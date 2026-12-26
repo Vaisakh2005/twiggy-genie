@@ -51,6 +51,7 @@ export default function Genie() {
   const [busy, setBusy] = useState(false);
   const [live, setLive] = useState<Step[]>([]);
   const [error, setError] = useState("");
+  const [draft, setDraft] = useState("");
 
   const voice = useVoice(token, (text) => send(text));
 
@@ -74,6 +75,7 @@ export default function Genie() {
     setInput("");
     setBusy(true);
     setLive([]);
+    setDraft("");
     setLines((l) => [...l, { who: "you", text: message }]);
     let steps: Step[] = [];
     try {
@@ -96,8 +98,11 @@ export default function Genie() {
           if (data.type === "start") steps = [...steps, data];
           else if (data.type === "end") steps = steps.map((x) => (x.id === data.id ? { ...x, ok: data.ok, ms: data.ms, result: data.result } : x));
           else if (data.type === "error") throw new Error(data.error);
+          else if (data.type === "delta") setDraft((d) => d + data.text);
+          else if (data.type === "reset") setDraft("");
           else {
             finished = true;
+            setDraft("");
             setChatState(data.state);
             const secs = (data.stats.ms / 1000).toFixed(1);
             setLines((l) => [...l, { who: "genie", text: data.reply, steps, secs }]);
@@ -111,6 +116,7 @@ export default function Genie() {
       setLines((l) => [...l, { who: "error", text: e instanceof Error ? e.message : "Chat failed", steps }]);
     }
     setLive([]);
+    setDraft("");
     setBusy(false);
   }
 
@@ -156,7 +162,11 @@ export default function Genie() {
             {busy && (
               <div>
                 <Steps steps={live} />
-                <p>Genie is working…</p>
+                {draft ? (
+                  <div style={{ maxWidth: "85%", padding: 12, borderRadius: 10, border: "1px solid #8a8f98", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{draft}</div>
+                ) : (
+                  <p>Genie is working…</p>
+                )}
               </div>
             )}
           </div>
