@@ -3,6 +3,9 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 const MODEL = process.env.GEMINI_MODEL ?? "gemini-3.5-flash-lite";
 const HIGH_VALUE = 2000;
 const YES = /^\s*(yes|yes please|yes,? (place|confirm|cancel|replace)( it| the order| my order| the cart| my cart)?|confirm|confirmed)\s*[.!]*\s*$/i;
+// "under 150" is a limit; "within 30 minutes" is not.
+const LIMIT_SAID = /\b(?:under|below|within|less than|max(?:imum)?|up ?to)\s*(?:rs\.?|inr|₹)?\s*(\d{2,5})\b(?!\s*(?:min|km|hour|hr))/i;
+const LIMIT_DROPPED = /\b(no|remove|forget)\b.{0,12}\b(limit|budget)\b/i;
 const SIZES = /\b(regular|large|small|medium|half|full)\b/gi;
 
 const SYSTEM = `You are Genie, the Twiggy food ordering assistant.
@@ -13,6 +16,8 @@ const SYSTEM = `You are Genie, the Twiggy food ordering assistant.
 - When the user names a dish, call add_to_cart with the closest match. Sizes, combos and prices of the same dish are handled by the app, which asks the user. Never list those yourself.
 - Only if differently named dishes could match, list them with their exact menu names and prices and ask which one.
 - Call get_menu before add_to_cart.
+- For desserts, search with query "dessert". For a price limit, set max_price.
+- If that search is empty, do not guess other dish names. Say nothing is available right now.
 - For "spicy", check spice_level in the menu.
 - To order: add_to_cart, then preview_order. You cannot place orders or replace a cart; the app does that after the user replies yes.
 - This is a text chat with no buttons. Never tell the user to tap or click anything.
@@ -27,7 +32,7 @@ type Pending =
   | { kind: "cancel"; args: Args }
   | { kind: "replace"; args: Args }
   | { kind: "choose"; args: Args; options: Dish[] };
-type State = { user: string; contents: any[]; pending: Pending | null; menus: Record<string, Dish[]> };
+type State = { user: string; contents: any[]; pending: Pending | null; menus: Record<string, Dish[]>; maxTotal?: number; noDessert?: boolean };
 export type Trace = { tool: string; args: unknown; result: unknown };
 
 const sign = (s: string) =>
@@ -167,6 +172,28 @@ export async function runGenie(opts: { url: string; token: string; message: stri
   state.pending = null; // a pending action lasts for one reply only
   state.contents.push({ role: "user", parts: [{ text: message }] });
 
+  if (LIMIT_DROPPED.test(message)) delete state.maxTotal;
+  else {
+    const said = message.match(LIMIT_SAID);
+    if (said) state.maxTotal = Number(said[1]);
+  }
+  const limit = state.maxTotal ?? Infinity;
+  const affordable = (dishes: Dish[]) => dishes.filter((d) => d.price <= limit);
+  // Stops an over-limit dish before it reaches the cart.
+  const overLimit = (args: Args) => {
+    const dish = Object.values(state.menus).flat().find((d) => d.id === args.dish_id);
+    const cost = dish ? dish.price * Number(args.quantity ?? 1) : 0;
+    return cost > limit ? `Rs ${cost} is above your limit of Rs ${limit}.` : "";
+  };
+
+  // After "no dessert", only a dish the user names may replace it.
+  const namesDish = (id: unknown) => {
+    const dish = Object.values(state.menus).flat().find((d) => d.id === id);
+    const named = !!dish && (" " + norm(message) + " ").includes(" " + familyKey(dish.name) + " ");
+    if (named) delete state.noDessert;
+    return named;
+  };
+
   const done = (reply: string) => {
     state.contents = trim(state.contents);
     return {
@@ -192,6 +219,9 @@ export async function runGenie(opts: { url: string; token: string; message: stri
     const id = preview[idKey] ?? preview.confirmation_id;
     const total = Number(preview.total ?? preview.total_amount);
     if (!id || !Number.isFinite(total)) return "";
+    if (total > limit) {
+      return `${orderText(preview)}\nThis is above your limit of Rs ${limit}, so I will not place it.`;
+    }
     state.pending = { kind: "place", args: { [idKey]: id }, total, askedTwice: false };
     return `${orderText(preview)}\nReply "yes" to place this order.`;
   };
@@ -202,6 +232,8 @@ export async function runGenie(opts: { url: string; token: string; message: stri
     return `${error.split(" Ask the user")[0]} Adding this will empty that cart. Reply "yes" to replace it.`;
   };
   const addThenPreview = async (args: Args) => {
+    const blocked = overLimit(args);
+    if (blocked) return blocked;
     const added = await run("add_to_cart", args);
     if (added.error) return askReplace(added, args) || `Could not add it: ${added.error}`;
     const preview = await run("preview_order", {});
@@ -220,7 +252,7 @@ export async function runGenie(opts: { url: string; token: string; message: stri
       .map((d) => familyKey(d.name))
       .filter((k) => k && said.includes(` ${k} `))
       .sort((a, b) => b.length - a.length)[0];
-    const options = narrow(menu.filter((d) => familyKey(d.name) === key), message);
+    const options = affordable(narrow(menu.filter((d) => familyKey(d.name) === key), message));
     if (options.length < 2) return "";
     const words: Record<string, number> = { two: 2, three: 3, four: 4, five: 5 };
     const found = message.match(/\b(?:add|order)\s+(\d{1,2}|two|three|four|five)\b/i)?.[1].toLowerCase();
@@ -301,13 +333,15 @@ export async function runGenie(opts: { url: string; token: string; message: stri
         state.pending = { kind: "cancel", args: call.args ?? {} };
         question = `Reply "yes" to cancel order ${call.args?.order_id}.`;
         result = { status: "waiting for the user to reply yes" };
+      } else if (call.name === "add_to_cart" && state.noDessert && !namesDish(call.args?.dish_id)) {
+        result = { error: "The user asked for a dessert. Do not add another dish unless they name it." };
       } else if (call.name === "add_to_cart") {
         const args: Args = { ...call.args };
         delete args.replace_cart; // the model can never replace a cart
 
         const menu = Object.values(state.menus).find((m) => m.some((d) => d.id === args.dish_id));
         const dish = menu?.find((d) => d.id === args.dish_id);
-        const family = dish ? menu!.filter((d) => familyKey(d.name) === familyKey(dish.name)) : [];
+        const family = dish ? affordable(menu!.filter((d) => familyKey(d.name) === familyKey(dish.name))) : [];
         if (family.length > 1 && args.quantity !== 0) {
           const cart = await run("view_cart", {});
           if (!cart.items?.some((i: any) => i.dish_id === args.dish_id)) {
@@ -322,11 +356,26 @@ export async function runGenie(opts: { url: string; token: string; message: stri
           }
         }
         if (!question) {
-          result = await run("add_to_cart", args);
+          const blocked = overLimit(args);
+          result = blocked
+            ? { error: `${blocked} Pick a cheaper dish or say none fits.` }
+            : await run("add_to_cart", args);
           question = askReplace(result, args);
         }
       } else {
         result = await run(call.name, call.args ?? {});
+        const a: any = call.args ?? {};
+        const dessertSearch = call.name === "search_restaurants" && /^\s*(desserts?|sweets?)\s*$/i.test(a.query ?? "");
+        const otherFilters = a.cuisine || a.min_rating || a.max_price_band || a.max_eta_minutes;
+        if (dessertSearch && !otherFilters && Array.isArray(result)) {
+          if (result.length) delete state.noDessert;
+          else {
+            state.noDessert = true;
+            const cap = Math.min(limit, a.max_price || Infinity);
+            const price = Number.isFinite(cap) ? " for Rs " + cap + " or less" : "";
+            question = "I found no open restaurant with a dessert" + price + " that suits your profile.";
+          }
+        }
         if (call.name === "get_menu" && result.dishes) {
           delete state.menus[result.restaurant_id];
           state.menus[result.restaurant_id] = result.dishes.map(({ id, name, price }: Dish) => ({ id, name, price }));
