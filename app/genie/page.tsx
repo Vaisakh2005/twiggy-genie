@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import Tracker from "./Tracker";
 
 type Step = { id: number; tool: string; args: unknown; ok?: boolean; ms?: number; result?: string };
 type Line = { who: "you" | "genie" | "error"; text: string; steps?: Step[]; secs?: string };
@@ -115,6 +116,9 @@ export default function Genie() {
             {lines.map((l, i) => (
               <div key={i} style={{ justifySelf: l.who === "you" ? "end" : "start", maxWidth: "85%", padding: 12, borderRadius: 10, border: `1px solid ${l.who === "error" ? "#c0362c" : "#8a8f98"}`, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
                 {l.text}
+                {l.who === "genie" && /^Order placed\./.test(l.text) && (
+                  <Tracker token={token} orderId={l.text.split("Order ID: ")[1]} />
+                )}
                 {l.steps && (
                   <div style={{ marginTop: 6 }}>
                     <Steps steps={l.steps} />
