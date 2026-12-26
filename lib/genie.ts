@@ -3,10 +3,16 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 const MODEL = process.env.GEMINI_MODEL ?? "gemini-3.5-flash-lite";
 const HIGH_VALUE = 2000;
 const YES = /^\s*(yes|yes please|yes,? (place|confirm|cancel|replace)( it| the order| my order| the cart| my cart)?|confirm|confirmed)\s*[.!]*\s*$/i;
+// Hinglish yes. The whole message must be the yes, so "haan but remove one" does not count.
+const HAAN = /^\s*(ha|haa|haan|han)( ?ji)?(,? (kar ?do|kar ?dijiye|order (kar ?do|kar ?dijiye|place kar ?do)|place kar ?do|confirm( kar ?do)?|cancel kar ?do|replace kar ?do))?\s*[.!]*\s*$/i;
+// A plain no to a pending question is answered by the server, so the model cannot claim a cancellation.
+const NO = /^\s*(no|nope|no thanks|nahi|nahin|nahi chahiye|mat karo|rehne do|cancel)\s*[.!]*\s*$/i;
+const NEGATIVE = /\b(no|not|don'?t|cancel|nahi|nahin|mat)\b/i;
 // "under 150" is a limit; "within 30 minutes" is not.
 const LIMIT_SAID = /\b(?:under|below|within|less than|max(?:imum)?|up ?to)\s*(?:rs\.?|inr|₹)?\s*(\d{2,5})\b(?!\s*(?:min|km|hour|hr))/i;
+const LIMIT_HINGLISH = /(\d{2,5})\s*(?:rs\.?|rupees?|rupaye)?\s*(?:ke andh?ar|ke under|se kam|se neeche|ke neeche|tak)\b/i;
 const LIMIT_DROPPED = /\b(no|remove|forget)\b.{0,12}\b(limit|budget)\b/i;
-const USUAL = /\b(usual|same as last time|reorder|repeat (my )?(last )?order)\b/i;
+const USUAL = /\b(usual|same as last time|reorder|repeat (my )?(last )?order|(hamesha|roz) wala|wahi order|(pichla|pichhla|last wala) order)\b/i;
 const SIZES = /\b(regular|large|small|medium|half|full)\b/gi;
 
 const SYSTEM = `You are Genie, the Twiggy food ordering assistant.
@@ -23,7 +29,8 @@ const SYSTEM = `You are Genie, the Twiggy food ordering assistant.
 - To order: add_to_cart, then preview_order. You cannot place orders or replace a cart; the app does that after the user replies yes.
 - This is a text chat with no buttons. Never tell the user to tap or click anything.
 - If the user says yes and you have no order result for it, call preview_order again.
-- To cancel: call cancel_order.
+- To cancel: call cancel_order. Never say something was ordered or cancelled unless a tool result says so.
+- The user may write Hinglish (Hindi in English letters). Reply in the same style. Keep dish names exactly as in the menu. Tool arguments stay in English.
 - Reply briefly in plain text. Prices are in Rs.`;
 
 type Dish = { id: string; name: string; price: number };
@@ -184,9 +191,9 @@ export async function runGenie(opts: { url: string; token: string; message: stri
   state.pending = null; // a pending action lasts for one reply only
   state.contents.push({ role: "user", parts: [{ text: message }] });
 
-  if (LIMIT_DROPPED.test(message)) delete state.maxTotal;
+  if (LIMIT_DROPPED.test(message) || /\b(limit|budget)\b.{0,8}\bhata/i.test(message)) delete state.maxTotal;
   else {
-    const said = message.match(LIMIT_SAID);
+    const said = message.match(LIMIT_SAID) ?? message.match(LIMIT_HINGLISH);
     if (said) state.maxTotal = Number(said[1]);
   }
   const limit = state.maxTotal ?? Infinity;
@@ -281,10 +288,10 @@ export async function runGenie(opts: { url: string; token: string; message: stri
 
   // If the model lists dish variants itself, replace its text with the server's numbered list.
   const serverList = () => {
-    if (!/\b(add|order)\b/i.test(message) || trace.some((t) => t.tool === "add_to_cart")) return "";
+    if (!/\b(add|order|daal|mangao|mangwao)\b/i.test(message) || trace.some((t) => t.tool === "add_to_cart")) return "";
     const fetched: any = trace.filter((t) => t.tool === "get_menu").pop()?.result;
     const menu: Dish[] =
-      fetched?.dishes ?? (/\bfrom\b/i.test(message) ? [] : Object.values(state.menus).pop() ?? []);
+      fetched?.dishes ?? (/\b(from|se)\b/i.test(message) ? [] : Object.values(state.menus).pop() ?? []);
     const said = ` ${norm(message)} `;
     const key = menu
       .map((d) => familyKey(d.name))
@@ -299,7 +306,12 @@ export async function runGenie(opts: { url: string; token: string; message: stri
     return chooseText(options.map(({ id, name, price }) => ({ id, name, price })));
   };
 
-  if (pending?.kind === "choose" && !/\b(no|not|don'?t|cancel)\b/i.test(message)) {
+  if (pending && NO.test(message)) {
+    const kept = { place: "I have not placed the order. Your items are still in the cart.", cancel: "I have not cancelled the order.", replace: "I have not changed your cart.", usual: "I have not changed your cart.", choose: "I have not added anything." };
+    return say(kept[pending.kind]);
+  }
+
+  if (pending?.kind === "choose" && !NEGATIVE.test(message)) {
     const number = message.match(/^\s*(?:option\s*|number\s*)?(\d{1,2})\s*[.!]*\s*$/i);
     const picked = number ? pending.options[Number(number[1]) - 1] : undefined;
     const left = picked ? [picked] : narrow(pending.options, message);
@@ -310,7 +322,7 @@ export async function runGenie(opts: { url: string; token: string; message: stri
     }
   }
 
-  if (pending && pending.kind !== "choose" && YES.test(message)) {
+  if (pending && pending.kind !== "choose" && (YES.test(message) || HAAN.test(message))) {
     if (pending.kind === "usual") return say(await orderUsual(true));
     if (pending.kind === "replace") return say(await addThenPreview({ ...pending.args, replace_cart: true }));
     if (pending.kind === "cancel") {
@@ -331,7 +343,7 @@ export async function runGenie(opts: { url: string; token: string; message: stri
     );
   }
 
-  if (USUAL.test(message) && !/\b(no|not|don'?t|cancel|track)\b/i.test(message)) {
+  if (USUAL.test(message) && !NEGATIVE.test(message) && !/\b(track|status|kahan|kidhar)\b/i.test(message)) {
     return say(await orderUsual(false));
   }
 
