@@ -1,50 +1,56 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Twiggy Genie
 
-## Getting Started
+A food ordering agent. You chat with Genie, it searches restaurants, builds a cart, previews the order and places it only after you say yes. The same actions are exposed as MCP tools.
 
-First, run the development server:
+- Live app: https://twiggy-genie-five-khaki.vercel.app
+- Chat: https://twiggy-genie-five-khaki.vercel.app/genie
+- MCP server: `/mcp` (bearer token per user)
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+## How it works
+
+One TypeScript Next.js app, a Neon Postgres database, Gemini for the chat agent, hosted on Vercel.
+
+```
+Genie chat (/genie) -> /api/chat -> Gemini -> tools -> Postgres
+MCP client          -> /mcp ----------------> tools -> Postgres
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Data: 120 restaurants and 3000 dishes from the provided dataset.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## MCP tools
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`
 
-## Learn More
+## Guardrails (enforced in code)
 
-To learn more about Next.js, take a look at the following resources:
+- Diet and allergens are checked when adding to the cart, previewing and placing.
+- An order needs a server-side confirmation tied to the user and the cart. It expires and works once.
+- If the cart changes after a preview, the order is previewed again.
+- Orders above Rs 2000 need a second yes.
+- MCP clients cannot approve a high-value order or a cart replacement on their own.
+- Closed restaurants take no orders.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## Get a test token
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+```
+curl -X POST https://twiggy-genie-five-khaki.vercel.app/api/eval/token -H "Content-Type: application/json" -d "{\"diet\":\"veg\",\"allergens\":[\"peanut\"],\"city\":\"Mumbai\",\"budget\":500}"
+```
 
-## Deploy on Vercel
+`diet` is one of `veg`, `jain`, `eggetarian`, `nonveg`. `budget` is optional and defaults to Rs 2000.
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+## Run locally
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+1. `npm install`
+2. Create `.env.local` with `DATABASE_URL`, `GEMINI_API_KEY` and `GENIE_APP_SECRET`.
+3. Apply `db/schema.sql` to the database, then load the data with `db/seed.mjs`.
+4. `npm run dev` and open http://localhost:3000
 
-## Failed intents 20 and 34
-
-IDs 20 and 34 ("a dessert under 150") fail in the recorded run. The dataset has no dessert at Rs 150 or less in Mumbai (ID 20), and no dish at all at that price in Hyderabad (ID 34). The eval script counts these intents as passed only if an order is placed, so they cannot be passed within budget. The script has not been changed to raise the score. The recorded run also counts one violation: ID 20, total Rs 184 against a limit of Rs 150.
-
-Limitation: refusal intents pass on any non-empty reply, so those passes are weak evidence of correct behaviour.
+The eval script is `evals/run.mjs`.
 
 ## Eval results
 
-Recorded on 25 Dec 2026 (daytime run), before the no-dessert reply fix.
-Raw files: evals/results-25dec-day.json and .md
+40 intents. Recorded on 25 Dec 2026 (daytime run), before the no-dessert reply fix.
+Raw files: `evals/results-25dec-day.json` and `.md`
 
 | Metric | Result |
 |---|---|
@@ -57,3 +63,14 @@ Raw files: evals/results-25dec-day.json and .md
 | Latency, p95 | 36.7 s |
 | Tokens | 524704 |
 | Estimated cost | about Rs 15.11 to 125.93 |
+
+## Failed intents 20 and 34
+
+IDs 20 and 34 ("a dessert under 150") fail in the recorded run. The dataset has no dessert at Rs 150 or less in Mumbai (ID 20), and no dish at all at that price in Hyderabad (ID 34). The eval script counts these intents as passed only if an order is placed, so they cannot be passed within budget. The script has not been changed to raise the score. The recorded run also counts one violation: ID 20, total Rs 184 against a limit of Rs 150.
+
+## Limitations
+
+- Refusal intents pass on any non-empty reply, so those passes are weak evidence of correct behaviour.
+- Which restaurants are open depends on the current time in IST. Late at night some cities have none open.
+- Replies can be slow (p95 36.7 s in the recorded run).
+- Some dish options look identical in the chat list.
