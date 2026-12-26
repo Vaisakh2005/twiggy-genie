@@ -5,6 +5,7 @@ import { searchInput, searchRestaurants } from "../../lib/search";
 import { menuInput, getMenu } from "../../lib/menu";
 import { addInput, addToCart, viewCart } from "../../lib/cart";
 import { placeInput, previewOrder, placeOrder } from "../../lib/order";
+import { usualOrder } from "../../lib/usual";
 import { trackInput, trackOrder, cancelInput, cancelOrder } from "../../lib/track";
 
 // replace_cart and confirm_high_value need a "yes" that only our chat can check.
@@ -60,6 +61,15 @@ const handler = createMcpHandler((server) => {
     async (_args, ctx) => {
       const user = ctx.http?.authInfo?.extra?.profile as any;
       return { content: [{ type: "text", text: JSON.stringify(await viewCart(user)) }] };
+    },
+  );
+
+  server.registerTool(
+    "get_usual",
+    { description: "Show the user's most frequent past order", inputSchema: z.object({}) },
+    async (_args, ctx) => {
+      const user = ctx.http?.authInfo?.extra?.profile as any;
+      return { content: [{ type: "text", text: JSON.stringify(await usualOrder(user)) }] };
     },
   );
 

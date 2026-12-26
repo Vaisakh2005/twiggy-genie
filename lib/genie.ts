@@ -6,6 +6,7 @@ const YES = /^\s*(yes|yes please|yes,? (place|confirm|cancel|replace)( it| the o
 // "under 150" is a limit; "within 30 minutes" is not.
 const LIMIT_SAID = /\b(?:under|below|within|less than|max(?:imum)?|up ?to)\s*(?:rs\.?|inr|₹)?\s*(\d{2,5})\b(?!\s*(?:min|km|hour|hr))/i;
 const LIMIT_DROPPED = /\b(no|remove|forget)\b.{0,12}\b(limit|budget)\b/i;
+const USUAL = /\b(usual|same as last time|reorder|repeat (my )?(last )?order)\b/i;
 const SIZES = /\b(regular|large|small|medium|half|full)\b/gi;
 
 const SYSTEM = `You are Genie, the Twiggy food ordering assistant.
@@ -31,6 +32,7 @@ type Pending =
   | { kind: "place"; args: Args; total: number; askedTwice: boolean }
   | { kind: "cancel"; args: Args }
   | { kind: "replace"; args: Args }
+  | { kind: "usual" }
   | { kind: "choose"; args: Args; options: Dish[] };
 type State = { user: string; contents: any[]; pending: Pending | null; menus: Record<string, Dish[]>; maxTotal?: number; noDessert?: boolean };
 export type Trace = { tool: string; args: unknown; result: unknown; ms: number };
@@ -251,6 +253,32 @@ export async function runGenie(opts: { url: string; token: string; message: stri
     return askPlace(preview) || "Added to your cart.";
   };
 
+  // Every dish goes through add_to_cart again, so diet, allergy and opening checks still apply.
+  const orderUsual = async (confirmed: boolean) => {
+    const usual = await run("get_usual", {});
+    if (usual.error) return usual.error;
+    const cart = await run("view_cart", {});
+    if (cart.items?.length && !confirmed) {
+      state.pending = { kind: "usual" };
+      const names = usual.items.map((i: any) => `${i.quantity} x ${i.name}`).join(", ");
+      return `Your usual is ${names} from ${usual.restaurant_name}. This will empty your current cart. Reply "yes" to replace it.`;
+    }
+    const empty = async (items: any[]) => {
+      for (const i of items) await run("add_to_cart", { dish_id: i.dish_id, quantity: 0 });
+    };
+    await empty(cart.items ?? []);
+    for (const i of usual.items) {
+      const added = await run("add_to_cart", { dish_id: i.dish_id, quantity: i.quantity });
+      if (added.error) {
+        await empty(usual.items);
+        return `I could not add your usual (${i.name}): ${added.error}`;
+      }
+    }
+    const preview = await run("preview_order", {});
+    if (preview.error) return `Added to your cart, but it cannot be ordered: ${preview.error}`;
+    return askPlace(preview) || "Added your usual to the cart.";
+  };
+
   // If the model lists dish variants itself, replace its text with the server's numbered list.
   const serverList = () => {
     if (!/\b(add|order)\b/i.test(message) || trace.some((t) => t.tool === "add_to_cart")) return "";
@@ -283,6 +311,7 @@ export async function runGenie(opts: { url: string; token: string; message: stri
   }
 
   if (pending && pending.kind !== "choose" && YES.test(message)) {
+    if (pending.kind === "usual") return say(await orderUsual(true));
     if (pending.kind === "replace") return say(await addThenPreview({ ...pending.args, replace_cart: true }));
     if (pending.kind === "cancel") {
       const r = await run("cancel_order", pending.args);
@@ -300,6 +329,10 @@ export async function runGenie(opts: { url: string; token: string; message: stri
         ? `Could not place the order: ${r.error}`
         : `Order placed. Total Rs ${r.total ?? pending.total}. Order ID: ${r.id}`,
     );
+  }
+
+  if (USUAL.test(message) && !/\b(no|not|don'?t|cancel|track)\b/i.test(message)) {
+    return say(await orderUsual(false));
   }
 
   const declarations = tools
