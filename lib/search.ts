@@ -3,13 +3,17 @@ import { z } from "zod";
 import { isDishAllowed } from "./diet";
 
 export const searchInput = z.object({
-  query: z.string().optional().describe("Restaurant, cuisine or dish name"),
+  query: z.string().optional().describe('Restaurant, cuisine or dish name. Use "dessert" for any sweet dish'),
+  max_price: z.number().optional().describe("Highest price of one dish, in Rs"),
   cuisine: z.string().optional(),
   max_eta_minutes: z.number().optional(),
   min_rating: z.number().optional(),
   max_price_band: z.number().int().optional(),
   include_closed: z.boolean().optional(),
 });
+
+const DESSERT_QUERY = /^\s*(desserts?|sweets?)\s*$/i;
+const DESSERT_DISH = /rasmalai|fruit custard|peanut chikki|gulab jamun|chocolate brownie/i;
 
 export function isOpenNow(hours: string) {
   const [start, end] = hours.split("-").map((t) => {
@@ -54,14 +58,18 @@ export async function searchRestaurants(args: z.infer<typeof searchInput>, user:
     WHERE lower(r.city) = lower(${user.city})`;
   const q = args.query?.toLowerCase();
   const has = (text: string) => !q || text.toLowerCase().includes(q);
+  const dessert = DESSERT_QUERY.test(q ?? "");
 
   return restaurants
     .map((r) => {
       const allowed = dishes.filter((d: any) => d.restaurant_id === r.id && isDishAllowed(d as any, user));
-      const matching = has(r.name) || has(r.cuisine) ? allowed : allowed.filter((d) => has(d.name));
+      const matching = dessert
+        ? allowed.filter((d) => DESSERT_DISH.test(d.name))
+        : has(r.name) || has(r.cuisine) ? allowed : allowed.filter((d) => has(d.name));
       const travel = travelMinutes(user, r);
       const eligible = matching.filter(
-        (d) => !args.max_eta_minutes || Math.round(d.prep_minutes + travel) <= args.max_eta_minutes,
+        (d) => (!args.max_eta_minutes || Math.round(d.prep_minutes + travel) <= args.max_eta_minutes)
+          && (!args.max_price || Number(d.price) <= args.max_price),
       );
       // Slowest eligible dish, so any of these dishes arrives within this time.
       const prep = Math.max(0, ...eligible.map((d) => d.prep_minutes));
@@ -71,6 +79,9 @@ export async function searchRestaurants(args: z.infer<typeof searchInput>, user:
         open_now: r.is_open && isOpenNow(r.open_hours),
         safe_dishes: allowed.length,
         matches: eligible.length > 0,
+        ...((q || args.max_price) && {
+          dishes: eligible.slice(0, 5).map((d) => ({ id: d.id, name: d.name, price: d.price })),
+        }),
       };
     })
     .filter((r) => r.matches
