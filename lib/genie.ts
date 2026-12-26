@@ -1,4 +1,5 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { namedPlace } from "./usual";
 
 const MODEL = process.env.GEMINI_MODEL ?? "gemini-3.5-flash-lite";
 const HIGH_VALUE = 2000;
@@ -39,7 +40,7 @@ type Pending =
   | { kind: "place"; args: Args; total: number; askedTwice: boolean }
   | { kind: "cancel"; args: Args }
   | { kind: "replace"; args: Args }
-  | { kind: "usual" }
+  | { kind: "usual"; restaurant: string }
   | { kind: "choose"; args: Args; options: Dish[] };
 type State = { user: string; contents: any[]; pending: Pending | null; menus: Record<string, Dish[]>; maxTotal?: number; noDessert?: boolean };
 export type Trace = { tool: string; args: unknown; result: unknown; ms: number };
@@ -261,12 +262,12 @@ export async function runGenie(opts: { url: string; token: string; message: stri
   };
 
   // Every dish goes through add_to_cart again, so diet, allergy and opening checks still apply.
-  const orderUsual = async (confirmed: boolean) => {
-    const usual = await run("get_usual", {});
+  const orderUsual = async (confirmed: boolean, restaurant: string) => {
+    const usual = await run("get_usual", restaurant ? { restaurant } : {});
     if (usual.error) return usual.error;
     const cart = await run("view_cart", {});
     if (cart.items?.length && !confirmed) {
-      state.pending = { kind: "usual" };
+      state.pending = { kind: "usual", restaurant };
       const names = usual.items.map((i: any) => `${i.quantity} x ${i.name}`).join(", ");
       return `Your usual is ${names} from ${usual.restaurant_name}. This will empty your current cart. Reply "yes" to replace it.`;
     }
@@ -323,7 +324,7 @@ export async function runGenie(opts: { url: string; token: string; message: stri
   }
 
   if (pending && pending.kind !== "choose" && (YES.test(message) || HAAN.test(message))) {
-    if (pending.kind === "usual") return say(await orderUsual(true));
+    if (pending.kind === "usual") return say(await orderUsual(true, pending.restaurant));
     if (pending.kind === "replace") return say(await addThenPreview({ ...pending.args, replace_cart: true }));
     if (pending.kind === "cancel") {
       const r = await run("cancel_order", pending.args);
@@ -344,7 +345,7 @@ export async function runGenie(opts: { url: string; token: string; message: stri
   }
 
   if (USUAL.test(message) && !NEGATIVE.test(message) && !/\b(track|status|kahan|kidhar)\b/i.test(message)) {
-    return say(await orderUsual(false));
+    return say(await orderUsual(false, namedPlace(message)));
   }
 
   const declarations = tools

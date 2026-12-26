@@ -66,10 +66,13 @@ const handler = createMcpHandler((server) => {
 
   server.registerTool(
     "get_usual",
-    { description: "Show the user's most frequent past order", inputSchema: z.object({}) },
-    async (_args, ctx) => {
+    {
+      description: "Show the user's most frequent past order, optionally from one restaurant",
+      inputSchema: z.object({ restaurant: z.string().max(80).optional() }),
+    },
+    async (args, ctx) => {
       const user = ctx.http?.authInfo?.extra?.profile as any;
-      return { content: [{ type: "text", text: JSON.stringify(await usualOrder(user)) }] };
+      return { content: [{ type: "text", text: JSON.stringify(await usualOrder(user, args.restaurant)) }] };
     },
   );
 
