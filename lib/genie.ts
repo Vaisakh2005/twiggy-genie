@@ -33,7 +33,10 @@ type Pending =
   | { kind: "replace"; args: Args }
   | { kind: "choose"; args: Args; options: Dish[] };
 type State = { user: string; contents: any[]; pending: Pending | null; menus: Record<string, Dish[]>; maxTotal?: number; noDessert?: boolean };
-export type Trace = { tool: string; args: unknown; result: unknown };
+export type Trace = { tool: string; args: unknown; result: unknown; ms: number };
+export type Step =
+  | { type: "start"; id: number; tool: string; args: unknown }
+  | { type: "end"; id: number; ok: boolean; ms: number; result: string };
 
 const sign = (s: string) =>
   createHmac("sha256", process.env.GEMINI_API_KEY!).update(s).digest("base64url");
@@ -114,7 +117,12 @@ async function mcp(url: string, token: string, method: string, params: unknown) 
   return json.result;
 }
 
-async function callTool(url: string, token: string, name: string, args: unknown, trace: Trace[]) {
+async function callTool(
+  url: string, token: string, name: string, args: unknown, trace: Trace[], onStep?: (s: Step) => void,
+) {
+  const id = trace.length;
+  const start = Date.now();
+  onStep?.({ type: "start", id, tool: name, args });
   const r = await mcp(url, token, "tools/call", { name, arguments: args });
   const text = r?.content?.[0]?.text ?? "";
   let data: any;
@@ -124,7 +132,9 @@ async function callTool(url: string, token: string, name: string, args: unknown,
     data = { message: text };
   }
   if (r?.isError) data = { error: text };
-  trace.push({ tool: name, args, result: data });
+  const ms = Date.now() - start;
+  trace.push({ tool: name, args, result: data, ms });
+  onStep?.({ type: "end", id, ok: !data?.error, ms, result: JSON.stringify(data).slice(0, 600) });
   return data;
 }
 
@@ -158,7 +168,7 @@ async function gemini(contents: any[], functionDeclarations: unknown[]) {
   throw new Error(failure);
 }
 
-export async function runGenie(opts: { url: string; token: string; message: string; state?: unknown }) {
+export async function runGenie(opts: { url: string; token: string; message: string; state?: unknown; onStep?: (s: Step) => void }) {
   const { url, token, message } = opts;
   const started = Date.now();
   const trace: Trace[] = [];
@@ -207,7 +217,7 @@ export async function runGenie(opts: { url: string; token: string; message: stri
     state.contents.push({ role: "model", parts: [{ text: reply }] });
     return done(reply);
   };
-  const run = (name: string, args: unknown) => callTool(url, token, name, args, trace);
+  const run = (name: string, args: unknown) => callTool(url, token, name, args, trace, opts.onStep);
 
   const placeSchema = tools.find((t: any) => t.name === "place_order")?.inputSchema;
   const idKey =

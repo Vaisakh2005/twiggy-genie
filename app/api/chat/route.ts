@@ -10,11 +10,41 @@ export async function POST(req: Request) {
   if (!message || message.length > 1000) {
     return Response.json({ error: "Send a message of up to 1000 characters." }, { status: 400 });
   }
-  try {
-    const url = new URL("/mcp", req.url).toString();
-    return Response.json(await runGenie({ url, token, message, state: body.state }));
-  } catch (e) {
+  const opts = { url: new URL("/mcp", req.url).toString(), token, message, state: body.state };
+  const fail = (e: unknown) => {
     console.error(e);
-    return Response.json({ error: e instanceof Error ? e.message : "Chat failed" }, { status: 502 });
+    return e instanceof Error ? e.message : "Chat failed";
+  };
+
+  // The chat page asks for a stream. Evals and curl still get one JSON reply.
+  if (!req.headers.get("accept")?.includes("application/x-ndjson")) {
+    try {
+      return Response.json(await runGenie(opts));
+    } catch (e) {
+      return Response.json({ error: fail(e) }, { status: 502 });
+    }
   }
+
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream({
+    async start(controller) {
+      // If the browser leaves, keep running so an order is not cut off halfway.
+      const send = (data: object) => {
+        try {
+          controller.enqueue(encoder.encode(JSON.stringify(data) + "\n"));
+        } catch {}
+      };
+      try {
+        send({ type: "done", ...(await runGenie({ ...opts, onStep: send })) });
+      } catch (e) {
+        send({ type: "error", error: fail(e) });
+      }
+      try {
+        controller.close();
+      } catch {}
+    },
+  });
+  return new Response(stream, {
+    headers: { "Content-Type": "application/x-ndjson", "Cache-Control": "no-cache, no-transform" },
+  });
 }
