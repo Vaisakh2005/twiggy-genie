@@ -44,7 +44,7 @@ Data: 120 restaurants and 3000 dishes from the provided dataset.
 ## Get a test token
 
 ```
-curl -X POST https://twiggy-genie-five-khaki.vercel.app/api/eval/token -H "Content-Type: application/json" -d "{\"diet\":\"veg\",\"allergens\":[\"peanut\"],\"city\":\"Mumbai\",\"budget\":500}"
+curl -X POST https://twiggy-genie-five-khaki.vercel.app/api/eval/token -H "Content-Type: application/json" -d "{\"diet\":\"veg\",\"allergens\":[\"peanut\"],\"city\":\"Mumbai\",\"budget\":1500}"
 ```
 
 `diet` is one of `veg`, `jain`, `eggetarian`, `nonveg`. `budget` is optional and defaults to Rs 2000.
