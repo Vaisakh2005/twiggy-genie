@@ -10,6 +10,7 @@ export default function Group({ token, onCart }: { token: string; onCart: () => 
   const [view, setView] = useState<View>();
   const [note, setNote] = useState("");
   const [ordered, setOrdered] = useState("");
+  const [placed, setPlaced] = useState<{ restaurant: string; total: number; items: View["items"] }>();
   const [entry, setEntry] = useState("");
 
   async function call(action: string, code = view?.code) {
@@ -25,7 +26,7 @@ export default function Group({ token, onCart }: { token: string; onCart: () => 
       return setNote(data.error ?? "Group order failed.");
     }
     if (data.left) { setView(undefined); history.replaceState(null, "", location.pathname); return; }
-    if (data.ordered) { setView(undefined); setNote(""); return setOrdered(data.ordered); }
+    if (data.ordered) { setView(undefined); setNote(""); setPlaced(data.order); return setOrdered(data.ordered); }
     setOrdered("");
     setView(data);
     if (action === "sync") setNote(data.skipped[0] ?? "");
@@ -52,7 +53,10 @@ export default function Group({ token, onCart }: { token: string; onCart: () => 
   return (
     <section className={styles.preferences} aria-label="Group order">
       <h3>Group order</h3>
-      {ordered && <><p>The host placed the order.</p><Tracker token={token} orderId={ordered} /></>}
+      {ordered && <><p>The host placed the order.</p>
+        {placed && <><p>{placed.restaurant}, total <strong>Rs {placed.total}</strong></p>
+          <ul>{placed.items.map((i) => <li key={i.dish_id}>{i.name} × {i.quantity}</li>)}</ul></>}
+        <Tracker token={token} orderId={ordered} /></>}
       {!view ? (
         <>
           {button("Start group order", () => void call("create"))}

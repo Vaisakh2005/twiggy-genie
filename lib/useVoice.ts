@@ -6,6 +6,7 @@ const AUTO_KEY = "genie-read-aloud";
 
 function spoken(text: string) {
   return text
+    .replace(/ ?🌶+/gu, "")
     .replace(/Order ID: \S+/g, "")
     .replace(/\bRs\.?\s*(\d+)/g, "$1 rupees")
     .replace(/₹\s*(\d+)/g, "$1 rupees")

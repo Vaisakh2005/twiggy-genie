@@ -127,6 +127,12 @@ function Activity({ steps, live = false, ms }: { steps: ToolTrace[]; live?: bool
   );
 }
 
+// Each chilli character in a reply is drawn as the small picture.
+function withChillies(text: string) {
+  return text.split("🌶").flatMap((part, i) => i === 0 ? [part]
+    : [<img key={i} src="/chili.png" alt="spicy" width={13} height={20} style={{ objectFit: "contain", verticalAlign: "text-bottom" }} />, part]);
+}
+
 function choicesOf(text: string) {
   const lines = text.split("\n");
   if (!lines.at(-1)?.trim().startsWith("Reply with the number")) return [];
@@ -154,13 +160,13 @@ function AssistantEntry({ entry, actionable, token, voiceActive, onVoice, send }
       <div className={styles.assistantBody}>
         <span className={styles.author}>Genie</span>
         <div className={styles.reply} data-error={entry.who === "error" || undefined}>
-          <p>{text}</p>
+          <p>{withChillies(text)}</p>
           {options.length > 0 && (
             <div className={styles.variants}>
               {options.map((option) => (
                 <button type="button" className={styles.variant} key={option.id} disabled={!actionable} onClick={() => send(option.id)}>
                   <span className={styles.optionNumber}>{option.id}</span>
-                  <span>{option.name}</span><strong>{money.format(option.price)}</strong>
+                  <span>{withChillies(option.name)}</span><strong>{money.format(option.price)}</strong>
                 </button>
               ))}
             </div>

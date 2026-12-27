@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { neon } from "@neondatabase/serverless";
 import { verifyToken } from "../../../lib/auth";
 import { addToCart, viewCart } from "../../../lib/cart";
+import { hostOrder } from "../../../lib/hostOrder";
 
 const no = (error: string, status = 400) => Response.json({ error }, { status });
 
@@ -25,7 +26,7 @@ export async function POST(req: Request) {
   const [group] = await sql`select * from group_carts where code = ${code} and expires_at > now()`;
   if (!group) {
     const [seen] = await sql`select order_id from order_viewers where code = ${code} and user_id = ${user.id}`;
-    if (seen) return Response.json({ ordered: seen.order_id });
+    if (seen) return Response.json({ ordered: seen.order_id, order: await hostOrder(user.id, seen.order_id) });
     await sql`insert into auth_fails (key) values (${key})`;
     return no("This group code is invalid, expired or already ordered.", 404);
   }

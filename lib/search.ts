@@ -56,16 +56,23 @@ export async function searchRestaurants(args: z.infer<typeof searchInput>, user:
   const restaurants = await sql`SELECT * FROM restaurants WHERE lower(city) = lower(${user.city})`;
   const dishes = await sql`SELECT d.* FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id
     WHERE lower(r.city) = lower(${user.city})`;
-  const q = args.query?.toLowerCase();
+  // "spicy" and "non veg" are filters, not words to find in a dish name.
+  const SPICY = /\b(spicy|spiciest)\b/g;
+  const NONVEG = /\bnon[- ]?veg(etarian)?\b/g;
+  const raw = args.query?.toLowerCase() ?? "";
+  const spicy = raw.search(SPICY) >= 0;
+  const nonveg = raw.search(NONVEG) >= 0;
+  const q = raw.replace(SPICY, "").replace(NONVEG, "").replace(/\b(food|dish|dishes)\b/g, "").trim() || undefined;
   const has = (text: string) => !q || text.toLowerCase().includes(q);
   const dessert = DESSERT_QUERY.test(q ?? "");
 
   return restaurants
     .map((r) => {
       const allowed = dishes.filter((d: any) => d.restaurant_id === r.id && isDishAllowed(d as any, user.fromApp ? { ...user, allergens: [] } : user));
-      const matching = dessert
+      const named = dessert
         ? allowed.filter((d) => DESSERT_DISH.test(d.name))
         : has(r.name) || has(r.cuisine) ? allowed : allowed.filter((d) => has(d.name));
+      const matching = named.filter((d) => (!spicy || d.spice_level >= 3) && (!nonveg || d.veg_type === "nonveg"));
       const travel = travelMinutes(user, r);
       const eligible = matching.filter(
         (d) => (!args.max_eta_minutes || Math.round(d.prep_minutes + travel) <= args.max_eta_minutes)
@@ -79,7 +86,7 @@ export async function searchRestaurants(args: z.infer<typeof searchInput>, user:
         open_now: r.is_open && isOpenNow(r.open_hours),
         safe_dishes: allowed.length,
         matches: eligible.length > 0,
-        ...((q || args.max_price) && {
+        ...((q || spicy || nonveg || args.max_price) && {
           dishes: eligible.slice(0, 5).map((d) => ({ id: d.id, name: d.name, price: d.price })),
         }),
       };

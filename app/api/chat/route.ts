@@ -2,6 +2,7 @@ import { neon } from "@neondatabase/serverless";
 import { saidAllergens } from "../../../lib/allergy";
 import { verifyToken } from "../../../lib/auth";
 import { runGenie } from "../../../lib/genie";
+import { hostReply } from "../../../lib/hostOrder";
 
 export const maxDuration = 60;
 
@@ -13,6 +14,13 @@ export async function POST(req: Request) {
   if (!message || message.length > 1000) {
     return Response.json({ error: "Send a message of up to 1000 characters." }, { status: 400 });
   }
+  // A group member asking what the host ordered is answered from the database.
+  if (/\bwhat\b.*\bhost\b.*\border|\bhost(['’]?s)? order\b/i.test(message)) {
+    const who = await verifyToken(req, token);
+    const reply = who && (await hostReply(who.clientId));
+    if (reply) return Response.json({ reply, state: body.state, trace: [] });
+  }
+
   // An allergy said in chat is saved to the profile.
   const heard = saidAllergens(message);
   const info = heard.length ? await verifyToken(req, token) : undefined;
