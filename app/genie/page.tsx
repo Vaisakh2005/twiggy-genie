@@ -303,27 +303,11 @@ export default function Genie() {
         if (response.status === 401) sessionStorage.removeItem("genie-token");
         if (!response.ok) return;
         setProfile(await response.json());
-        try {
-          const chat = JSON.parse(sessionStorage.getItem("genie-chat") ?? "null");
-          if (chat?.token === saved) {
-            turn.current = Math.max(0, ...chat.lines.map((l: Entry) => l.id));
-            setLines(chat.lines);
-            setChatState(chat.state);
-          }
-        } catch { /* a damaged saved chat is ignored */ }
         setToken(saved);
         void refreshCart(saved);
       }).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  // Keep the conversation across reloads, in this tab only.
-  useEffect(() => {
-    if (!token || !lines.length) return;
-    try {
-      sessionStorage.setItem("genie-chat", JSON.stringify({ token, lines, state: chatState }));
-    } catch { /* storage full: the chat still works */ }
-  }, [token, lines, chatState]);
 
   function openAuth(mode: Mode = "login") {
     setAuthMode(mode);
@@ -387,7 +371,6 @@ export default function Genie() {
   function resetChat() {
     if (sending.current) return;
     voice.stop();
-    sessionStorage.removeItem("genie-chat");
     setChatState(undefined);
     setLines([]);
     setInput("");
