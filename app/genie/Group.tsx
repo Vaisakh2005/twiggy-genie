@@ -4,13 +4,13 @@ import { useEffect, useState } from "react";
 import Tracker from "./Tracker";
 import styles from "./genie.module.css";
 
-type View = { code: string; host: boolean; items: { dish_id: string; name: string; quantity: number }[]; skipped: string[] };
+type View = { code: string; host: boolean; items: { dish_id: string; name: string; quantity: number }[]; skipped: string[]; due?: number; overBudget?: boolean; owed?: { name: string; amount: number }[] };
 
 export default function Group({ token, onCart }: { token: string; onCart: () => void }) {
   const [view, setView] = useState<View>();
   const [note, setNote] = useState("");
   const [ordered, setOrdered] = useState("");
-  const [placed, setPlaced] = useState<{ restaurant: string; total: number; items: View["items"] }>();
+  const [placed, setPlaced] = useState<{ restaurant: string; total: number; due?: number; items: View["items"] }>();
   const [entry, setEntry] = useState("");
 
   async function call(action: string, code = view?.code) {
@@ -54,6 +54,7 @@ export default function Group({ token, onCart }: { token: string; onCart: () => 
     <section className={styles.preferences} aria-label="Group order">
       <h3>Group order</h3>
       {ordered && <><p>The host placed the order.</p>
+        {!!placed?.due && <p role="status"><strong>Please send Rs {placed.due} to the host.</strong></p>}
         {placed && <><p>{placed.restaurant}, total <strong>Rs {placed.total}</strong></p>
           <ul>{placed.items.map((i) => <li key={i.dish_id}>{i.name} × {i.quantity}</li>)}</ul></>}
         <Tracker token={token} orderId={ordered} /></>}
@@ -71,12 +72,14 @@ export default function Group({ token, onCart }: { token: string; onCart: () => 
           {view.items.map((i) => <p key={i.dish_id}>{i.name} <strong>× {i.quantity}</strong></p>)}
           {view.host ? (
             <>
+              {view.owed?.map((p) => <p key={p.name}>{p.name} owes you <strong>Rs {p.amount}</strong></p>)}
               {button("Copy code", () => void navigator.clipboard.writeText(view.code).then(() => setNote("Code copied.")))}
               {button("Copy invite link", () => void navigator.clipboard.writeText(location.href).then(() => setNote("Link copied.")))}
               {button("Move to my cart", () => void call("take"))}
             </>
           ) : (
             <>
+              {!!view.due && <p>Your share <strong>Rs {view.due}</strong>. Send it to the host.{view.overBudget ? " This is above your budget." : ""}</p>}
               <p>Add dishes as usual. They reach the host automatically and leave your cart when the host takes them. Only the host can order.</p>
               {button("Leave group", () => void call("leave"))}
             </>

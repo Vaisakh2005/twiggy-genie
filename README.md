@@ -74,3 +74,4 @@ IDs 20 and 34 ("a dessert under 150") fail in the recorded run. The dataset has 
 - Which restaurants are open depends on the current time in IST. Late at night some cities have none open.
 - Replies can be slow (p95 36.7 s in the recorded run).
 - Some dish options look identical in the chat list.
+- Orders above Rs 2000 cannot be placed through an outside MCP client, because the second yes has to come from the user in Twiggy's own chat.

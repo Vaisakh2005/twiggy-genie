@@ -3,6 +3,8 @@ import { namedPlace } from "./usual";
 import { neon } from "@neondatabase/serverless";
 import { removalAsked, saidAllergens } from "./allergy";
 import { verifyToken } from "./auth";
+import { groupRestaurant } from "./hostOrder";
+import { groupShares } from "./shares";
 
 const MODEL = process.env.GEMINI_MODEL ?? "gemini-3.5-flash-lite";
 const HIGH_VALUE = 2000;
@@ -16,6 +18,10 @@ const YOU_CHOOSE = /\b(?:(?:whichever|whatever) you (?:think|feel|like|want)|you
 const ASKS_PICK = /\b(suggest|recommend|best|better)\b/i;
 const asksPick = (message: string) =>
   ASKS_PICK.test(message) && !YOU_CHOOSE.test(message) && !/\b(add|order)\b/i.test(message);
+// "spicy under 300" or "show paneer" is a look around. It must not touch the cart.
+const BROWSE = /\b(spicy|mild|non[- ]?veg|under|below|within|less than|show|find|search|options|dikhao)\b/i;
+const WANTS_ORDER = /\b(add|order|buy|checkout|daal\w*|mangao|mangwao)\b/i;
+export const browseOnly = (message: string) => BROWSE.test(message) && !WANTS_ORDER.test(message);
 const topRated = (options: Dish[]) => [...options].sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0))[0];
 const suggestText = (d: Dish) =>
   `I suggest ${d.name} for Rs ${d.price}${d.rating ? `, rated ${d.rating}` : ""}. Say "add it" to add it, or name another.`;
@@ -57,15 +63,16 @@ const SYSTEM = `You are Genie, the Twiggy food ordering assistant.
 - For desserts, search with query "dessert". For a price limit, set max_price.
 - A price limit applies only to the request it was said in and its follow-ups. A new request without a price has no limit.
 - If that search is empty, do not guess other dish names. Say nothing is available right now.
-- For spicy or non-veg requests, search with query "spicy", "non veg" or "spicy non veg". Spice levels are spice_level in the menu.
+- For spicy, mild or non-veg requests, search with query "spicy", "not spicy", "non veg" or a mix such as "spicy non veg". Spice levels are spice_level in the menu.
 - To order: add_to_cart, then preview_order. You cannot place orders or replace a cart; the app does that after the user replies yes.
 - This is a text chat with no buttons. Never tell the user to tap or click anything.
 - If the user says yes and you have no order result for it, call preview_order again.
 - To cancel: call cancel_order. Never say something was ordered or cancelled unless a tool result says so.
 - Keep dish names exactly as in the menu. Tool arguments are always in English.
+- List cart items one per line, each starting with •.
 - Reply briefly in plain text, with no markdown symbols. Prices are in Rs.`;
 
-type Dish = { id: string; name: string; price: number; rating?: number; spice_level?: number };
+type Dish = { id: string; name: string; price: number; rating?: number; spice_level?: number; restaurant?: string };
 type Args = Record<string, unknown>;
 type Pending =
   | { kind: "place"; args: Args; total: number; askedTwice: boolean }
@@ -75,7 +82,7 @@ type Pending =
   | { kind: "unallergy"; names: string[] }
   | { kind: "usual"; restaurant: string }
   | { kind: "choose"; args: Args; options: Dish[]; suggested?: string };
-type State = { user: string; contents: any[]; pending: Pending | null; menus: Record<string, Dish[]>; maxTotal?: number; noDessert?: boolean; allergens?: string[] };
+type State = { user: string; contents: any[]; pending: Pending | null; menus: Record<string, Dish[]>; maxTotal?: number; noDessert?: boolean; allergens?: string[]; listed?: Dish[] };
 export type Trace = { tool: string; args: unknown; result: unknown; ms: number };
 export type Step =
   | { type: "start"; id: number; tool: string; args: unknown }
@@ -129,27 +136,51 @@ function narrow(options: Dish[], message: string) {
 }
 
 // One chilli per spice level; none for level 0.
-const chillies = (level?: number) => (level ? " " + "🌶".repeat(level) : "");
+const chillies = (level?: number) => (level ? " - " + "🌶".repeat(level) : "");
 
-// Adds chillies to numbered lines the model wrote, matched by dish name and price.
-function addChillies(reply: string, dishes: Dish[]) {
-  const left = [...dishes];
-  return reply.split("\n").map((line) => {
-    if (line.includes("🌶")) return line;
-    const m = line.match(/^(\d+\.\s+)(.+?)(?:\s+-\s+spice level:?\s*\d)?\s+-\s+Rs\.?\s*(\d+)(.*)$/i);
+// "3", "add 3" or "option 3": a position in the last numbered list.
+const PICK = /^\s*(?:(?:add|order)\s+)?(?:option\s*|number\s*)?(\d{1,2})(?:\s+please)?\s*[.!]*\s*$/i;
+// "spice level of the above", not "how spicy is <dish>".
+const SPICE_OF_LIST = /^\s*(?:show(?: me)? )?(?:the )?(?:spice|spicy) ?levels?\s*\??\s*$|\b(?:spice|spicy|spiciness)\b.*\b(?:above|these|those|them|list)\b/i;
+
+// Matches the numbered lines of a reply to real dishes, and writes each with its chillies.
+async function readList(reply: string, city: string, known: Dish[]) {
+  if (!/^\d+\.\s.*Rs\.?\s*\d/m.test(reply)) return { reply, listed: [] as Dish[] };
+  const sql = neon(process.env.DATABASE_URL!);
+  const all = (await sql`SELECT d.id, d.name, d.price, d.spice_level, r.name AS restaurant
+    FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id
+    WHERE lower(r.city) = lower(${city})`) as unknown as Dish[];
+  const listed: Dish[] = [];
+  const used = new Set<string>();
+  const order = known.map((k) => k.id);
+  const rank = (d: Dish) => (order.includes(d.id) ? order.indexOf(d.id) : order.length);
+  all.sort((a, b) => rank(a) - rank(b));
+  const lines = reply.split("\n").map((line) => {
+    const m = line.match(/^(\d+\.\s+)(.+?)(?:\s+-\s+|\s+for\s+)(?:.*?)Rs\.?\s*(\d+)(.*)$/i);
     if (!m) return line;
-    const at = left.findIndex((d) => norm(d.name) === norm(m[2]) && d.price === Number(m[3]));
-    if (at < 0) return line;
-    const [dish] = left.splice(at, 1);
-    return `${m[1]}${m[2]}${chillies(dish.spice_level)} - Rs ${m[3]}${m[4]}`;
-  }).join("\n");
+    const [, number, text, price, rest] = m;
+    const [name, place] = text.split(/\s+(?:at|from)\s+/);
+    const same = all.filter((d) => norm(d.name) === norm(name) && Number(d.price) === Number(price)
+      && (!place || norm(d.restaurant!) === norm(place.split(" - ")[0])));
+    const free = same.filter((d) => !used.has(d.id));
+    const hot = line.split("🌶").length - 1;
+    const dish = free.find((d) => hot && d.spice_level === hot && rank(d) < order.length)
+      ?? free.find((d) => rank(d) < order.length)
+      ?? (new Set(free.map((d) => d.restaurant)).size === 1 ? free[0] : undefined);
+    if (!dish) return line;
+    used.add(dish.id);
+    listed[parseInt(number, 10) - 1] = ({ id: dish.id, name: dish.name, price: Number(dish.price), spice_level: dish.spice_level, restaurant: dish.restaurant });
+    return `${number}${dish.name}${place ? " at " + dish.restaurant : ""}${chillies(dish.spice_level)} - Rs ${price}${rest}`;
+  });
+  return { reply: lines.join("\n"), listed };
 }
 
 // "set my diet to veg" or "my budget is 500", alone or joined by "and".
 function prefsAsked(message: string) {
   const prefs: { diet?: string; budget?: number } = {};
-  for (const part of message.trim().replace(/[.!]+$/, "").split(/\s*(?:,|\band\b)\s*/i)) {
-    const budget = part.match(/^(?:please )?(?:(?:set|change|update|make) )?(?:my )?budget(?: (?:is|to|as|of))? ?(?:rs\.?|inr|₹)? ?(\d{2,6})$/i);
+  const text = message.trim().replace(/(\d),(?=\d{3})/g, "$1").replace(/[.!]+$/, "");
+  for (const part of text.split(/\s*(?:,|\band\b)\s*/i)) {
+    const budget = part.match(/^(?:(?:please|can you) )?(?:(?:set|change|update|make|increase|raise|reduce|lower|decrease|adjust) |i have (?:a )?)?(?:(?:my|the) )?budget(?: (?:is|to|as|of|at))?(?: now)? ?[:=]? ?(?:rs\.?|inr|₹)? ?(\d{2,6})(?: ?(?:rs\.?|rupees))?(?: please)?$/i);
     const diet = part.match(/^(?:please )?(?:(?:set|change|update|switch) (?:my )?(?:diet(?:ary preference)?|preference)(?: (?:to|as))?|my diet is|i am|i'm|im|make me) (non[- ]?veg(?:etarian)?|veg(?:etarian)?|jain|eggetarian|all)$/i);
     if (budget && Number(budget[1]) > 0) prefs.budget = Number(budget[1]);
     else if (diet) {
@@ -165,10 +196,12 @@ const chooseText = (options: Dish[]) =>
 
 function orderText(cart: any) {
   const lines = (cart.items ?? []).map(
-    (i: any) => `${i.quantity} x ${i.name} (Rs ${i.price} each) = Rs ${i.line_total}`,
+    (i: any) => `• ${i.quantity} x ${i.name} (Rs ${i.price} each) = Rs ${i.line_total}`,
   );
   const budget = cart.over_budget ? "\nThis is above your budget." : "";
-  return `${cart.restaurant_name}\n${lines.join("\n")}\nTotal Rs ${cart.total}${budget}`;
+  const share = cart.own_total < cart.total
+    ? `\nYour share Rs ${cart.own_total}. Collect Rs ${cart.total - cart.own_total} from your group.` : "";
+  return `${cart.restaurant_name}\n${lines.join("\n")}\nTotal Rs ${cart.total}${share}${budget}`;
 }
 
 async function mcp(url: string, token: string, method: string, params: unknown, allergens: string[] = []) {
@@ -326,9 +359,12 @@ export async function runGenie(opts: { url: string; token: string; message: stri
     state.menus = {}; // earlier menus were not filtered for this
   }
   const who = await mcp(url, token, "tools/call", { name: "whoami", arguments: {} }, state.allergens);
-  const filtered: string[] = JSON.parse(who.content[0].text).allergens ?? [];
+  const profile = JSON.parse(who.content[0].text);
+  const filtered: string[] = profile.allergens ?? [];
+  const group = await groupRestaurant(profile.id);
   const safety = `The user has these allergies, and the app warns before adding such dishes: ${filtered.join(", ") || "none"}. ` +
-    "Never say food is safe for any other allergy. Say you cannot check it.";
+    "Never say food is safe for any other allergy. Say you cannot check it." +
+    (group ? `\n- This user is a guest in a group order at ${group.name} (restaurant_id ${group.id}). Only that restaurant can be used. For any food request, call get_menu with that id. The host places the order.` : "");
 
   const said = message.match(LIMIT_SAID) ?? message.match(LIMIT_HINGLISH);
   let dropped: number | undefined; // the old limit, if this message ends it
@@ -336,7 +372,7 @@ export async function runGenie(opts: { url: string; token: string; message: stri
     dropped = state.maxTotal;
     delete state.maxTotal;
   } else if (said) state.maxTotal = Number(said[1]);
-  const limit = state.maxTotal ?? Infinity;
+  let limit = state.maxTotal ?? Infinity;
   const affordable = (dishes: Dish[]) => dishes.filter((d) => d.price <= limit);
   // Stops an over-limit dish before it reaches the cart.
   const overLimit = (args: Args) => {
@@ -353,8 +389,9 @@ export async function runGenie(opts: { url: string; token: string; message: stri
     return named;
   };
 
-  const done = (text: string) => {
-    const reply = addChillies(text, Object.values(state.menus).flat());
+  const done = async (text: string) => {
+    const { reply, listed } = await readList(text, profile.city, [...Object.values(state.menus).flat(), ...(state.listed ?? []).filter(Boolean)]);
+    if (listed.length) state.listed = listed;
     state.contents = trim(state.contents);
     return {
       reply,
@@ -379,7 +416,7 @@ export async function runGenie(opts: { url: string; token: string; message: stri
     const id = preview[idKey] ?? preview.confirmation_id;
     const total = Number(preview.total ?? preview.total_amount);
     if (!id || !Number.isFinite(total)) return "";
-    if (total > limit) {
+    if (Number(preview.own_total ?? total) > limit) {
       return `${orderText(preview)}\nThis is above your limit of Rs ${limit}, so I will not place it.`;
     }
     state.pending = { kind: "place", args: { [idKey]: id }, total, askedTwice: false };
@@ -395,13 +432,22 @@ export async function runGenie(opts: { url: string; token: string; message: stri
     state.pending = { kind: "replace", args };
     return `${error.split(" Ask the user")[0]} Adding this will empty that cart. Reply "yes" to replace it.`;
   };
+  // A group member cannot order, so say what happens to the dish instead.
+  const notPlaced = (error: string) => error.startsWith("You are in a group order")
+    ? "Added. It goes to the group automatically, and the host places the order. Send the host your share, shown under Group order."
+    : `Added to your cart, but it cannot be ordered: ${error}`;
   const addThenPreview = async (args: Args) => {
     const blocked = overLimit(args);
     if (blocked) return blocked;
     const added = await run("add_to_cart", args);
     if (added.error) return askReplace(added, args) || `Could not add it: ${added.error}`;
+    // A price said for this dish is not a limit on dishes that were already in the cart.
+    if (added.items?.some((i: any) => i.dish_id !== args.dish_id)) {
+      limit = Infinity;
+      delete state.maxTotal;
+    }
     const preview = await run("preview_order", {});
-    if (preview.error) return `Added to your cart, but it cannot be ordered: ${preview.error}`;
+    if (preview.error) return notPlaced(preview.error);
     return askPlace(preview) || "Added to your cart.";
   };
 
@@ -427,7 +473,7 @@ export async function runGenie(opts: { url: string; token: string; message: stri
       }
     }
     const preview = await run("preview_order", {});
-    if (preview.error) return `Added to your cart, but it cannot be ordered: ${preview.error}`;
+    if (preview.error) return notPlaced(preview.error);
     return askPlace(preview) || "Added your usual to the cart.";
   };
 
@@ -472,6 +518,16 @@ export async function runGenie(opts: { url: string; token: string; message: stri
     return say(`Saved your ${changed.join(", ")}.`);
   }
 
+  // Up to two dishes from each restaurant in the last search, within the price limit.
+  const dishList = () => {
+    const found: any = trace.filter((t) => t.tool === "search_restaurants").pop()?.result;
+    if (!Array.isArray(found)) return "";
+    const picks = found.flatMap((r: any) => affordable(r.dishes ?? []).slice(0, 2)
+      .map((d) => `${d.name} at ${r.name} - Rs ${d.price}`)).slice(0, 10);
+    if (!picks.length) return "";
+    return `${picks.map((p, i) => `${i + 1}. ${p}`).join("\n")}\nTo add one, reply with its number.`;
+  };
+
   if (removal) {
     const names = removal === "all" ? filtered : removal.filter((a) => filtered.includes(a));
     if (!names.length) return say("You have no such allergy saved, so there is nothing to remove.");
@@ -483,6 +539,45 @@ export async function runGenie(opts: { url: string; token: string; message: stri
     const kept = { unallergy: "I have not changed your allergies.", allergy: "I have not added it.", place: "I have not placed the order. Your items are still in the cart.", cancel: "I have not cancelled the order.", replace: "I have not changed your cart.", usual: "I have not changed your cart.", choose: "I have not added anything." };
     return say(kept[pending.kind]);
   }
+
+  if (/^\s*(?:(?:(?:show|view|see|check)(?: me)? )?(?:(?:my|the) )?cart(?: (?:dikhao|batao))?|what(?:'s|s| is)? in (?:my |the )?cart)\s*[?.!]*\s*$/i.test(message)) {
+    const cart = await run("view_cart", {});
+    if (cart.error) return say(cart.error);
+    if (!cart.items?.length) return say("Your cart is empty.");
+    const lines = cart.items.map((i: any) => `• ${i.name} x ${i.quantity} - Rs ${i.line_total}`);
+    return say(`${cart.restaurant_name}\n${lines.join("\n")}\nTotal Rs ${cart.total}`);
+  }
+
+  // "best biryani under 300": rank dishes by their rating and the distance together.
+  // Longer requests with other conditions are left to the model.
+  if (/\bbest\b/i.test(message) && message.trim().split(/\s+/).length <= 8
+    && !/\b(add|order|restaurants?|usual|veg|vegetarian|jain|egg|no|without|allerg\w*|minutes?|mins?)\b/i.test(message)) {
+    const price = message.match(/\b(?:under|below|within|less than)\s*(?:rs\.?|₹)?\s*(\d+)/i);
+    const words = message.toLowerCase()
+      .replace(/\b(?:under|below|within|less than)\s*(?:rs\.?|₹)?\s*\d+/g, "")
+      .replace(/\b(what|which|is|are|the|a|me|my|i|can|you|show|give|get|suggest|recommend|find|some|best|dish|dishes|food|item|items|near|nearby|around|here|to|eat|today|now|please|one|at|from)\b|'s|[^a-z\s-]/g, "")
+      .replace(/\s+/g, " ").trim();
+    const found = await run("search_restaurants", { query: `best ${words}`.trim(), ...(price && { max_price: Number(price[1]) }) });
+    if (found.error) return say(found.error);
+    const ranked = (Array.isArray(found) ? found : [])
+      .flatMap((r: any) => (r.dishes ?? []).slice(0, 2).map((d: any) => ({ ...d, restaurant: r.name, km: r.distance_km })))
+      .sort((a: any, b: any) => b.rating - 0.1 * b.km - (a.rating - 0.1 * a.km)).slice(0, 5);
+    if (!ranked.length) return say("Nothing matching that is available right now.");
+    if (price) state.maxTotal = Number(price[1]);
+    const lines = ranked.map((d: any, i: number) =>
+      `${i + 1}. ${d.name} at ${d.restaurant} - Rs ${d.price}, rated ${Number(d.rating).toFixed(1)}, ${d.km} km`);
+    return say(`Best by rating and distance:\n${lines.join("\n")}\nTo add one, reply with its number.`);
+  }
+
+  if (state.listed?.length && SPICE_OF_LIST.test(message)) {
+    const lines = state.listed.filter(Boolean).map((d, i) =>
+      `${i + 1}. ${d.name} at ${d.restaurant}${chillies(d.spice_level)} - Rs ${d.price}${d.spice_level ? "" : " (not spicy)"}`);
+    return say(`Spice levels:\n${lines.join("\n")}`);
+  }
+
+  const position = pending?.kind === "choose" ? undefined : message.match(PICK)?.[1];
+  const fromList = position ? state.listed?.[Number(position) - 1] : undefined;
+  if (fromList) return say(await addThenPreview({ quantity: 1, dish_id: fromList.id }));
 
   if (/\b(spiciest|most spicy|hottest)\b/i.test(message) && !NEGATIVE.test(message)) {
     const menu = pending?.kind === "choose" ? pending.options : Object.values(state.menus).pop() ?? [];
@@ -498,7 +593,7 @@ export async function runGenie(opts: { url: string; token: string; message: stri
   }
 
   if (pending?.kind === "choose" && !NEGATIVE.test(message)) {
-    const number = message.match(/^\s*(?:option\s*|number\s*)?(\d{1,2})\s*[.!]*\s*$/i);
+    const number = message.match(PICK);
     const picked = number ? pending.options[Number(number[1]) - 1] : undefined;
     if (asksPick(message)) {
       const options = narrow(pending.options, message);
@@ -543,12 +638,16 @@ export async function runGenie(opts: { url: string; token: string; message: stri
       return say(`This order is Rs ${pending.total}, above Rs ${HIGH_VALUE}. Reply yes once more to place it.`);
     }
     const args = high ? { ...pending.args, confirm_high_value: true } : pending.args;
+    // Read the shares first, because placing the order closes the group.
+    const me = profile.id;
+    const owed = await groupShares({ hostId: me }, (await run("view_cart", {})).items ?? []);
+    const collect = owed.length ? `\nCollect from your group:\n${owed.map((p) => `• ${p.name}: Rs ${p.amount}`).join("\n")}` : "";
     const r = await run("place_order", args);
     if (!r.error) delete state.maxTotal;
     return say(
       r.error
         ? `Could not place the order: ${r.error}`
-        : `Order placed. Total Rs ${r.total ?? pending.total}. Order ID: ${r.id}`,
+        : `Order placed. Total Rs ${r.total ?? pending.total}. Order ID: ${r.id}${collect}`,
     );
   }
 
@@ -596,6 +695,13 @@ export async function runGenie(opts: { url: string; token: string; message: stri
         return say(list);
       }
       const reply = content.parts.filter((p: any) => p.text && !p.thought).map((p: any) => p.text).join("");
+      // A dish search answered with restaurant names only: list the dishes instead.
+      const dishes = /\brestaurants?\b/i.test(message) || /\bRs\.?\s*\d/.test(reply)
+        || trace.some((t) => t.tool !== "search_restaurants") ? "" : dishList();
+      if (dishes) {
+        state.contents.pop();
+        return say(dishes);
+      }
       // A question about the numbered list keeps it open, so "yes" can accept Genie's pick.
       if (pending?.kind === "choose" && !state.pending && !trace.length && !NEGATIVE.test(message)) {
         const picks = narrow(pending.options, reply);
@@ -629,6 +735,14 @@ export async function runGenie(opts: { url: string; token: string; message: stri
           question = suggestText(best);
         }
         result = { error: "The user only asked for a suggestion. Nothing was added." };
+      } else if ((call.name === "add_to_cart" || call.name === "preview_order") && browseOnly(message)) {
+        result = { error: "The user is only browsing. Nothing was added. List matching dishes with prices." };
+        // Show the server's own list, so that replying with a number works.
+        const menu = (Object.values(state.menus).pop() ?? [])
+          .filter((d) => d.price <= limit && (!/\bspicy\b/i.test(message) || /\bnot spicy\b/i.test(message) || d.spice_level));
+        question = dishList() || (menu.length
+          ? `${menu.slice(0, 10).map((d, i) => `${i + 1}. ${d.name} - Rs ${d.price}`).join("\n")}\nTo add one, reply with its number.`
+          : "");
       } else if (call.name === "add_to_cart") {
         const args: Args = { ...call.args };
         delete args.replace_cart; // the model can never replace a cart

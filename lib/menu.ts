@@ -1,6 +1,7 @@
 import { neon } from "@neondatabase/serverless";
 import { z } from "zod";
 import { isDishAllowed } from "./diet";
+import { groupRestaurant } from "./hostOrder";
 import { isOpenNow } from "./search";
 
 export const menuInput = z.object({
@@ -12,6 +13,9 @@ export async function getMenu(args: z.infer<typeof menuInput>, user: any) {
   const [r] = await sql`SELECT * FROM restaurants
     WHERE id = ${args.restaurant_id} AND lower(city) = lower(${user.city})`;
   if (!r) return { error: "Restaurant not found in your city" };
+  const group = await groupRestaurant(user.id);
+  if (group && group.id !== r.id)
+    return { error: `This group is ordering from ${group.name} (restaurant_id ${group.id}). Show that menu instead.` };
   const dishes = await sql`SELECT * FROM dishes WHERE restaurant_id = ${r.id} ORDER BY rating DESC`;
 
   return {

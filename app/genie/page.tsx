@@ -127,12 +127,6 @@ function Activity({ steps, live = false, ms }: { steps: ToolTrace[]; live?: bool
   );
 }
 
-// Each chilli character in a reply is drawn as the small picture.
-function withChillies(text: string) {
-  return text.split("🌶").flatMap((part, i) => i === 0 ? [part]
-    : [<img key={i} src="/chili.png" alt="spicy" width={13} height={20} style={{ objectFit: "contain", verticalAlign: "text-bottom" }} />, part]);
-}
-
 function choicesOf(text: string) {
   const lines = text.split("\n");
   if (!lines.at(-1)?.trim().startsWith("Reply with the number")) return [];
@@ -160,13 +154,13 @@ function AssistantEntry({ entry, actionable, token, voiceActive, onVoice, send }
       <div className={styles.assistantBody}>
         <span className={styles.author}>Genie</span>
         <div className={styles.reply} data-error={entry.who === "error" || undefined}>
-          <p>{withChillies(text)}</p>
+          <p>{text}</p>
           {options.length > 0 && (
             <div className={styles.variants}>
               {options.map((option) => (
                 <button type="button" className={styles.variant} key={option.id} disabled={!actionable} onClick={() => send(option.id)}>
                   <span className={styles.optionNumber}>{option.id}</span>
-                  <span>{withChillies(option.name)}</span><strong>{money.format(option.price)}</strong>
+                  <span>{option.name}</span><strong>{money.format(option.price)}</strong>
                 </button>
               ))}
             </div>
@@ -309,11 +303,27 @@ export default function Genie() {
         if (response.status === 401) sessionStorage.removeItem("genie-token");
         if (!response.ok) return;
         setProfile(await response.json());
+        try {
+          const chat = JSON.parse(sessionStorage.getItem("genie-chat") ?? "null");
+          if (chat?.token === saved) {
+            turn.current = Math.max(0, ...chat.lines.map((l: Entry) => l.id));
+            setLines(chat.lines);
+            setChatState(chat.state);
+          }
+        } catch { /* a damaged saved chat is ignored */ }
         setToken(saved);
         void refreshCart(saved);
       }).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Keep the conversation across reloads, in this tab only.
+  useEffect(() => {
+    if (!token || !lines.length) return;
+    try {
+      sessionStorage.setItem("genie-chat", JSON.stringify({ token, lines, state: chatState }));
+    } catch { /* storage full: the chat still works */ }
+  }, [token, lines, chatState]);
 
   function openAuth(mode: Mode = "login") {
     setAuthMode(mode);
@@ -377,6 +387,7 @@ export default function Genie() {
   function resetChat() {
     if (sending.current) return;
     voice.stop();
+    sessionStorage.removeItem("genie-chat");
     setChatState(undefined);
     setLines([]);
     setInput("");

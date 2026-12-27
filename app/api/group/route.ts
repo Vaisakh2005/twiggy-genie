@@ -3,6 +3,7 @@ import { neon } from "@neondatabase/serverless";
 import { verifyToken } from "../../../lib/auth";
 import { addToCart, viewCart } from "../../../lib/cart";
 import { hostOrder } from "../../../lib/hostOrder";
+import { groupShares } from "../../../lib/shares";
 
 const no = (error: string, status = 400) => Response.json({ error }, { status });
 
@@ -74,11 +75,29 @@ export async function POST(req: Request) {
       if (added.error) { skipped.push(`${i.name}: ${added.error}`); continue; }
       // Moved, not copied: clear it from the members so a sync cannot send it again.
       await sql.transaction([
+        sql`insert into group_shares (code, user_id, dish_id, quantity)
+          select code, user_id, dish_id, quantity from group_items where code = ${code} and dish_id = ${i.dish_id}
+          on conflict (code, user_id, dish_id) do update set quantity = group_shares.quantity + excluded.quantity`,
         sql`delete from cart_items where dish_id = ${i.dish_id} and user_id in (select user_id from group_items where code = ${code} and dish_id = ${i.dish_id})`,
         sql`delete from group_items where code = ${code} and dish_id = ${i.dish_id}`,
       ]);
       items.splice(items.indexOf(i), 1);
     }
   }
-  return Response.json({ code, host, items, skipped });
+  // Who owes the host what: dishes already taken, plus dishes still waiting.
+  const hostCart = (await viewCart({ ...user, id: group.host_id })).items;
+  const owed = await groupShares({ code }, hostCart);
+  const waiting = await sql`select g.user_id, u.email, sum(g.quantity * d.price)::int as amount from group_items g
+    join dishes d on d.id = g.dish_id join users u on u.id = g.user_id where g.code = ${code} group by g.user_id, u.email`;
+  for (const w of waiting) {
+    const person = owed.find((p) => p.userId === String(w.user_id));
+    if (person) person.amount += w.amount;
+    else owed.push({ userId: String(w.user_id), name: String(w.email ?? "Guest").split("@")[0], amount: w.amount });
+  }
+  const members = owed.filter((p) => p.userId !== String(group.host_id));
+  const due = members.find((p) => p.userId === String(user.id))?.amount ?? 0;
+  return Response.json({
+    code, host, items, skipped,
+    ...(host ? { owed: members.map(({ name, amount }) => ({ name, amount })) } : { due, overBudget: due > user.budget }),
+  });
 }

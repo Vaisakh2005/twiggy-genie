@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { neon } from "@neondatabase/serverless";
 import { z } from "zod";
 import { viewCart } from "./cart";
+import { groupShares } from "./shares";
 import { isOpenNow } from "./search";
 
 const LIMIT = 2000;
@@ -34,6 +35,9 @@ export async function previewOrder(user: any) {
   const checked = await checkCart(user);
   if ("error" in checked) return checked;
   const { cart, hash } = checked;
+  // In a group, the host's budget covers only the host's own dishes.
+  const others = (await groupShares({ hostId: user.id }, cart.items)).reduce((s, p) => s + p.amount, 0);
+  const own = cart.total - others;
   const [c] = await sql`INSERT INTO confirmations (user_id, cart_hash, total, expires_at)
     VALUES (${user.id}, ${hash}, ${cart.total}, now() + interval '5 minutes')
     RETURNING id, expires_at`;
@@ -41,7 +45,8 @@ export async function previewOrder(user: any) {
     ...cart,
     confirmation_id: c.id,
     expires_at: c.expires_at,
-    over_budget: cart.total > user.budget,
+    own_total: own,
+    over_budget: own > user.budget,
     needs_second_confirmation: cart.total > LIMIT,
     next: "Show this to the user and call place_order only after they say yes.",
   };

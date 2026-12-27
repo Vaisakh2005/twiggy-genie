@@ -1,6 +1,7 @@
 import { neon } from "@neondatabase/serverless";
 import { z } from "zod";
 import { isDishAllowed } from "./diet";
+import { groupRestaurant } from "./hostOrder";
 
 export const searchInput = z.object({
   query: z.string().optional().describe('Restaurant, cuisine or dish name. Use "dessert" for any sweet dish'),
@@ -10,6 +11,8 @@ export const searchInput = z.object({
   min_rating: z.number().optional(),
   max_price_band: z.number().int().optional(),
   include_closed: z.boolean().optional(),
+  diet: z.enum(["veg", "jain", "eggetarian", "nonveg"]).optional().describe("Diet said in this request; only narrows the saved profile"),
+  exclude_allergens: z.array(z.string()).optional().describe('Allergens to leave out for this request, such as "peanut"'),
 });
 
 const DESSERT_QUERY = /^\s*(desserts?|sweets?)\s*$/i;
@@ -44,11 +47,14 @@ function km(lat1: number, lng1: number, lat2: number, lng2: number) {
   return Math.sqrt(x * x + y * y) * 6371;
 }
 
-function travelMinutes(user: any, r: any) {
+// A kilometre costs a tenth of a star, so nearer and better rated both rank higher.
+const score = (rating: number, distance: number) => Number(rating) - 0.1 * distance;
+
+function distanceKm(user: any, r: any) {
   const centre = CITY_CENTRES[String(user.city).toLowerCase()];
   const lat = user.lat ?? centre?.[0] ?? r.lat;
   const lng = user.lng ?? centre?.[1] ?? r.lng;
-  return km(Number(lat), Number(lng), Number(r.lat), Number(r.lng)) * MINUTES_PER_KM;
+  return km(Number(lat), Number(lng), Number(r.lat), Number(r.lng));
 }
 
 export async function searchRestaurants(args: z.infer<typeof searchInput>, user: any) {
@@ -59,21 +65,34 @@ export async function searchRestaurants(args: z.infer<typeof searchInput>, user:
   // "spicy" and "non veg" are filters, not words to find in a dish name.
   const SPICY = /\b(spicy|spiciest)\b/g;
   const NONVEG = /\bnon[- ]?veg(etarian)?\b/g;
-  const raw = args.query?.toLowerCase() ?? "";
-  const spicy = raw.search(SPICY) >= 0;
+  const BEST = /\b(best|top[- ]rated|top)\b/g;
+  const said = args.query?.toLowerCase() ?? "";
+  const best = said.search(BEST) >= 0;
+  const raw = said.replace(BEST, "");
+  const banned = (args.exclude_allergens ?? []).map((a) => a.toLowerCase().trim().replace(/ /g, "_").replace(/s$/, ""))
+    .flatMap((a) => (a === "nut" ? ["peanut", "tree_nut"] : [a]));
+  const person = { ...user, allergens: [...(user.allergens ?? []), ...banned] };
+  const MILD = /\b(not (very |too )?spicy|non[- ]?spicy|less spicy|mild)\b/g;
+  const mild = raw.search(MILD) >= 0;
+  const spicy = !mild && raw.search(SPICY) >= 0;
   const nonveg = raw.search(NONVEG) >= 0;
-  const q = raw.replace(SPICY, "").replace(NONVEG, "").replace(/\b(food|dish|dishes)\b/g, "").trim() || undefined;
+  const q = raw.replace(MILD, "").replace(SPICY, "").replace(NONVEG, "").replace(/\b(food|dish|dishes)\b/g, "").trim() || undefined;
   const has = (text: string) => !q || text.toLowerCase().includes(q);
   const dessert = DESSERT_QUERY.test(q ?? "");
 
+  // A group guest can only use the restaurant the host picked.
+  const group = await groupRestaurant(user.id);
   return restaurants
+    .filter((r) => !group || r.id === group.id)
     .map((r) => {
-      const allowed = dishes.filter((d: any) => d.restaurant_id === r.id && isDishAllowed(d as any, user.fromApp ? { ...user, allergens: [] } : user));
+      const allowed = dishes.filter((d: any) => d.restaurant_id === r.id && isDishAllowed(d as any, person)
+        && (!args.diet || isDishAllowed(d as any, { ...person, diet: args.diet })));
       const named = dessert
         ? allowed.filter((d) => DESSERT_DISH.test(d.name))
         : has(r.name) || has(r.cuisine) ? allowed : allowed.filter((d) => has(d.name));
-      const matching = named.filter((d) => (!spicy || d.spice_level >= 3) && (!nonveg || d.veg_type === "nonveg"));
-      const travel = travelMinutes(user, r);
+      const matching = named.filter((d) => (!spicy || d.spice_level >= 3) && (!mild || d.spice_level <= 1) && (!nonveg || d.veg_type === "nonveg"));
+      const distance = distanceKm(user, r);
+      const travel = distance * MINUTES_PER_KM;
       const eligible = matching.filter(
         (d) => (!args.max_eta_minutes || Math.round(d.prep_minutes + travel) <= args.max_eta_minutes)
           && (!args.max_price || Number(d.price) <= args.max_price),
@@ -85,9 +104,11 @@ export async function searchRestaurants(args: z.infer<typeof searchInput>, user:
         eta_minutes: Math.round(prep + travel),
         open_now: r.is_open && isOpenNow(r.open_hours),
         safe_dishes: allowed.length,
+        distance_km: Math.round(distance * 10) / 10,
         matches: eligible.length > 0,
-        ...((q || spicy || nonveg || args.max_price) && {
-          dishes: eligible.slice(0, 5).map((d) => ({ id: d.id, name: d.name, price: d.price })),
+        ...((best || q || mild || spicy || nonveg || args.max_price) && {
+          dishes: (best ? [...eligible].sort((a, b) => Number(b.rating) - Number(a.rating)) : eligible)
+            .slice(0, 5).map((d) => ({ id: d.id, name: d.name, price: d.price, rating: d.rating })),
         }),
       };
     })
@@ -96,7 +117,7 @@ export async function searchRestaurants(args: z.infer<typeof searchInput>, user:
       && (!args.cuisine || r.cuisine.toLowerCase().includes(args.cuisine.toLowerCase()))
       && (!args.min_rating || r.rating >= args.min_rating)
       && (!args.max_price_band || r.price_band <= args.max_price_band))
-    .sort((a, b) => b.rating - a.rating)
+    .sort((a, b) => best ? score(b.rating, b.distance_km) - score(a.rating, a.distance_km) : b.rating - a.rating)
     .slice(0, 10)
     .map(({ matches, ...r }) => r);
 }
