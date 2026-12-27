@@ -62,7 +62,7 @@ export async function searchRestaurants(args: z.infer<typeof searchInput>, user:
 
   return restaurants
     .map((r) => {
-      const allowed = dishes.filter((d: any) => d.restaurant_id === r.id && isDishAllowed(d as any, user));
+      const allowed = dishes.filter((d: any) => d.restaurant_id === r.id && isDishAllowed(d as any, user.fromApp ? { ...user, allergens: [] } : user));
       const matching = dessert
         ? allowed.filter((d) => DESSERT_DISH.test(d.name))
         : has(r.name) || has(r.cuisine) ? allowed : allowed.filter((d) => has(d.name));

@@ -33,7 +33,7 @@ const handler = createMcpHandler((server) => {
     { description: "Search restaurants safe for the user's diet and allergies", inputSchema: searchInput },
     async (args, ctx) => {
       const user = ctx.http?.authInfo?.extra?.profile as any;
-      const results = await searchRestaurants(args, user);
+      const results = await searchRestaurants(args, { ...user, fromApp: !!ctx.http?.authInfo?.extra?.fromApp });
       return { content: [{ type: "text", text: JSON.stringify(results) }] };
     },
   );
@@ -43,7 +43,7 @@ const handler = createMcpHandler((server) => {
     { description: "Get a restaurant's dishes that are safe for the user", inputSchema: menuInput },
     async (args, ctx) => {
       const user = ctx.http?.authInfo?.extra?.profile as any;
-      return { content: [{ type: "text", text: JSON.stringify(await getMenu(args, user)) }] };
+      return { content: [{ type: "text", text: JSON.stringify(await getMenu(args, { ...user, fromApp: !!ctx.http?.authInfo?.extra?.fromApp })) }] };
     },
   );
 
@@ -53,7 +53,7 @@ const handler = createMcpHandler((server) => {
     async (args, ctx) => {
       const user = ctx.http?.authInfo?.extra?.profile as any;
       if (args.replace_cart && !ctx.http?.authInfo?.extra?.fromApp) return blocked;
-      return { content: [{ type: "text", text: JSON.stringify(await addToCart(args, user)) }] };
+      return { content: [{ type: "text", text: JSON.stringify(await addToCart(args, { ...user, fromApp: !!ctx.http?.authInfo?.extra?.fromApp })) }] };
     },
   );
 

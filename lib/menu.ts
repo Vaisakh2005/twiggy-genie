@@ -19,8 +19,11 @@ export async function getMenu(args: z.infer<typeof menuInput>, user: any) {
     name: r.name,
     open_now: r.is_open && isOpenNow(r.open_hours),
     dishes: dishes
-      .filter((d) => isDishAllowed(d as any, user))
+      // Our chat lists allergen dishes with a warning; other MCP clients never see them.
+      .filter((d) => isDishAllowed(d as any, user.fromApp ? { ...user, allergens: [] } : user))
+      .filter((d) => !user.fromApp || user.diet !== "nonveg" || d.veg_type === "nonveg")
       .map(({ id, name, veg_type, jain_friendly, allergens, spice_level, price, rating }) =>
-        ({ id, name, veg_type, jain_friendly, allergens, spice_level, price, rating })),
+        ({ id, name, veg_type, jain_friendly, allergens, spice_level, price, rating,
+        warning: allergens.filter((a: string) => user.allergens.includes(a.toLowerCase())).join(", ").replaceAll("_", " ") })),
   };
 }

@@ -1,6 +1,6 @@
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 
-const DIETS = ["veg", "jain", "eggetarian", "nonveg"];
+const DIETS = ["all", "veg", "jain", "eggetarian", "nonveg"];
 const ALLERGENS = ["peanut", "shellfish", "dairy", "gluten", "soy", "tree_nut", "egg"];
 
 export function hashPassword(password: string) {

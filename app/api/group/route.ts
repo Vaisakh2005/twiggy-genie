@@ -63,9 +63,9 @@ export async function POST(req: Request) {
     from group_items g join dishes d on d.id = g.dish_id where g.code = ${code} group by g.dish_id, d.name order by d.name`;
   if (body?.action === "take") {
     if (!host) return no("Only the person who started the group can do this.", 403);
-    // The host's diet, allergy and opening checks apply. Ordering still needs the usual "yes".
+    // Restaurant and opening checks apply. Ordering still needs the usual "yes".
     for (const i of items) {
-      const added: any = await addToCart({ dish_id: i.dish_id, quantity: Math.min(i.quantity, 20) } as any, user);
+      const added: any = await addToCart({ dish_id: i.dish_id, quantity: Math.min(i.quantity, 20) } as any, user, true);
       if (added.error) skipped.push(`${i.name}: ${added.error}`);
     }
   }
