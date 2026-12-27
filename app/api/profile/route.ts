@@ -27,5 +27,10 @@ export async function PUT(req: Request) {
     UPDATE users SET diet = ${p.diet}, allergens = ${p.allergens}, city = ${p.city},
       address = ${p.address}, budget = ${p.budget}
     WHERE id = ${auth.clientId}`;
+  // A new city means new coordinates and an empty cart.
+  if (p.city.toLowerCase() !== String(auth.extra.profile.city).toLowerCase()) {
+    await sql`UPDATE users SET lat = NULL, lng = NULL WHERE id = ${auth.clientId}`;
+    await sql`DELETE FROM cart_items WHERE user_id = ${auth.clientId}`;
+  }
   return Response.json(p);
 }

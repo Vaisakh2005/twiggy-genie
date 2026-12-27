@@ -381,7 +381,8 @@ export async function runGenie(opts: { url: string; token: string; message: stri
 
   // If the model lists dish variants itself, replace its text with the server's numbered list.
   const variants = (): Dish[] => {
-    if (!/\b(add|order|daal|mangao|mangwao)\b/i.test(message) || trace.some((t) => t.tool === "add_to_cart")) return [];
+    if (trace.some((t) => t.tool === "add_to_cart")) return [];
+    const adding = /\b(add|order|daal|mangao|mangwao)\b/i.test(message);
     const fetched: any = trace.filter((t) => t.tool === "get_menu").pop()?.result;
     const menu: Dish[] =
       fetched?.dishes ?? (/\b(from|se)\b/i.test(message) ? [] : Object.values(state.menus).pop() ?? []);
@@ -390,6 +391,8 @@ export async function runGenie(opts: { url: string; token: string; message: stri
       .map((d) => familyKey(d.name))
       .filter((k) => k && said.includes(` ${k} `))
       .sort((a, b) => b.length - a.length)[0];
+    // A bare dish name ("vada pav") gets the same list, so "add it" can accept a suggestion from it.
+    if (!adding && norm(message) !== key) return [];
     const options = affordable(narrow(menu.filter((d) => familyKey(d.name) === key), message));
     return options.length < 2 ? [] : options;
   };

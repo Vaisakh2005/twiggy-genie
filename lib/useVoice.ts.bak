@@ -1,0 +1,77 @@
+"use client";
+/* eslint-disable @typescript-eslint/no-explicit-any */
+import { useEffect, useRef, useState } from "react";
+
+const problems: Record<string, string> = {
+  "not-allowed": "Microphone is blocked. Allow it from the icon in the address bar.",
+  "audio-capture": "No microphone found. Check the Windows input device.",
+  network: "The browser's speech service could not be reached. Try Chrome or Edge.",
+  "no-speech": "I did not hear anything. Check the mic and try again.",
+  "service-not-allowed": "This browser does not allow speech recognition. Try Chrome or Edge.",
+};
+
+function spoken(reply: string) {
+  return reply
+    .replace(/[*_`#]/g, "")
+    .replace(/(\d+)\s*mins?\b/gi, (_, n) => `${n} ${n === "1" ? "minute" : "minutes"}`)
+    .replace(/(?:₹|\bRs\.?)\s*(\d+(?:\.\d+)?)/g, "$1 rupees");
+}
+
+export function useVoice(onText: (text: string) => void) {
+  const [supported, setSupported] = useState(false);
+  const [listening, setListening] = useState(false);
+  const [error, setError] = useState("");
+  const rec = useRef<any>(null);
+
+  useEffect(() => {
+    const w = window as any;
+    setSupported(Boolean(w.SpeechRecognition || w.webkitSpeechRecognition));
+    return () => {
+      rec.current?.abort();
+      window.speechSynthesis?.cancel();
+    };
+  }, []);
+
+  function listen() {
+    const w = window as any;
+    const Recognition = w.SpeechRecognition || w.webkitSpeechRecognition;
+    if (!Recognition) return;
+    window.speechSynthesis?.cancel();
+    setError("");
+
+    const r = new Recognition();
+    r.lang = "en-IN";
+    r.interimResults = false;
+    r.onresult = (e: any) => {
+      // drop the trailing full stop so a spoken "Yes." is read as "yes"
+      const text = e.results[0][0].transcript.trim().replace(/[.!?]+$/, "");
+      if (text) onText(text);
+    };
+    r.onend = () => setListening(false);
+    r.onerror = (e: any) => {
+      setListening(false);
+      if (e.error !== "aborted") setError(`${problems[e.error] ?? "Voice input failed."} (${e.error})`);
+    };
+    rec.current = r;
+    setListening(true);
+    r.start();
+  }
+
+  function stop() {
+    rec.current?.stop();
+  }
+
+  function speak(reply: string) {
+    if (!window.speechSynthesis) return;
+    window.speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(spoken(reply));
+    u.lang = "en-IN";
+    window.speechSynthesis.speak(u);
+  }
+
+  function hush() {
+    window.speechSynthesis?.cancel();
+  }
+
+  return { supported, listening, error, listen, stop, speak, hush };
+}

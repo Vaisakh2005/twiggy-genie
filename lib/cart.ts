@@ -42,6 +42,19 @@ export async function addToCart(args: z.infer<typeof addInput>, user: any) {
   if (!isDishAllowed(d as any, user)) return { error: "Blocked: dish does not match your diet or allergies" };
   if (!d.is_open || !isOpenNow(d.open_hours)) return { error: "Restaurant is closed" };
 
+  // In a group, members can only add what the host's order can take: same restaurant, host's diet.
+  const [host] = await sql`SELECT u.* FROM group_members m JOIN group_carts g ON g.code = m.code
+    JOIN users u ON u.id = g.host_id
+    WHERE m.user_id = ${user.id} AND g.host_id <> ${user.id} AND g.expires_at > now()`;
+  if (host) {
+    const picked = await viewCart(host);
+    if (!picked.restaurant_id) return { error: "The host has not picked a restaurant yet. Wait for their first dish." };
+    if (picked.restaurant_id !== d.restaurant_id)
+      return { error: `This group is ordering from ${picked.restaurant_name}. Choose a dish from there, or leave the group.` };
+    if (!isDishAllowed(d as any, host as any))
+      return { error: "The host places the order, and their diet or allergy settings block this dish." };
+  }
+
   const cart = await viewCart(user);
   const otherRestaurant = cart.restaurant_id && cart.restaurant_id !== d.restaurant_id;
   if (otherRestaurant && !args.replace_cart) {

@@ -14,6 +14,10 @@ export const placeInput = z.object({
 
 async function checkCart(user: any) {
   const sql = neon(process.env.DATABASE_URL!);
+  // Only the host of a group order can place it. Checked here, so chat and MCP both obey it.
+  const [member] = await sql`SELECT 1 FROM group_members m JOIN group_carts g ON g.code = m.code
+    WHERE m.user_id = ${user.id} AND g.host_id <> ${user.id} AND g.expires_at > now()`;
+  if (member) return { error: "You are in a group order, so only the host can place it. Leave the group to order on your own." };
   const cart = await viewCart(user);
   if (!cart.items.length) return { error: "Cart is empty" };
   if (cart.items.some((i) => !i.safe)) return { error: "Blocked: cart has a dish that does not match your diet or allergies" };
@@ -69,5 +73,13 @@ export async function placeOrder(args: z.infer<typeof placeInput>, user: any) {
     )
     SELECT * FROM o`;
 
+  if (order) {
+    // The host's order ends the group and clears what members sent to it.
+    await sql.transaction([
+      sql`DELETE FROM cart_items WHERE user_id IN (SELECT m.user_id FROM group_members m
+        JOIN group_carts g ON g.code = m.code WHERE g.host_id = ${user.id} AND g.expires_at > now())`,
+      sql`UPDATE group_carts SET expires_at = now() WHERE host_id = ${user.id} AND expires_at > now()`,
+    ]);
+  }
   return order ?? { error: "Confirmation is invalid, expired, used, or the cart changed. Preview again." };
 }
