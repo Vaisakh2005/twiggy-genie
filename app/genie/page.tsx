@@ -294,6 +294,21 @@ export default function Genie() {
     if (view) view.scrollTop = view.scrollHeight;
   }, [lines.length, live.draft.length, live.steps.length]);
 
+  // Stay signed in across reloads. sessionStorage is cleared when the tab closes.
+  useEffect(() => {
+    const saved = sessionStorage.getItem("genie-token");
+    if (!saved) return;
+    void fetch("/api/profile", { headers: { Authorization: "Bearer " + saved }, cache: "no-store" })
+      .then(async (response) => {
+        if (response.status === 401) sessionStorage.removeItem("genie-token");
+        if (!response.ok) return;
+        setProfile(await response.json());
+        setToken(saved);
+        void refreshCart(saved);
+      }).catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   function openAuth(mode: Mode = "login") {
     setAuthMode(mode);
     setAuthError("");
@@ -341,6 +356,7 @@ export default function Genie() {
       if (!response.ok) throw new Error(response.status === 401 ? "That token is invalid or expired." : "Couldn’t load your profile.");
       setProfile(await response.json());
       setToken(session);
+      sessionStorage.setItem("genie-token", session);
       element.reset();
       authDialog.current?.close();
       void refreshCart(session);
@@ -379,6 +395,7 @@ export default function Genie() {
     void fetch("/api/auth/login", { method: "DELETE", headers: { Authorization: "Bearer " + token } });
     resetChat();
     cartVersion.current++;
+    sessionStorage.removeItem("genie-token");
     setToken("");
     setProfile({});
     setCart(emptyCart);
@@ -445,9 +462,10 @@ export default function Genie() {
     } catch (error) {
       setLines((current) => [...current, { id, who: "error", text: error instanceof Error ? error.message : "Chat failed.", steps }]);
       void refreshCart(token);
-      void fetch("/api/profile", { headers: { Authorization: "Bearer " + token } })
-        .then(async (r) => { if (r.ok) setProfile(await r.json()); }).catch(() => {});
     } finally {
+      // Chat can add or remove an allergy, so reload the preferences after every message.
+      void fetch("/api/profile", { headers: { Authorization: "Bearer " + token }, cache: "no-store" })
+        .then(async (r) => { if (r.ok) setProfile(await r.json()); }).catch(() => {});
       setLive({ draft: "", steps: [] });
       setBusy(false);
       sending.current = false;
