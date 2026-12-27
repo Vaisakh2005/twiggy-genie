@@ -184,8 +184,8 @@ function AssistantEntry({ entry, actionable, token, voiceActive, onVoice, send }
   );
 }
 
-function CartPanel({ cart, cartError, profile, signedIn, onRefresh, onReview, open, onClose, busy, token, onDiet }: {
-  onDiet: (value: string) => void;
+function CartPanel({ cart, cartError, profile, signedIn, onRefresh, onReview, open, onClose, busy, token, onPrefs }: {
+  onPrefs: (change: Partial<Profile>) => void;
   token: string;
   cart: Cart; cartError: string; profile: Profile; signedIn: boolean; onRefresh: () => void;
   onReview: () => void; open: boolean; onClose: () => void; busy: boolean;
@@ -227,9 +227,10 @@ function CartPanel({ cart, cartError, profile, signedIn, onRefresh, onReview, op
       {signedIn && (diet || profile.allergens?.length || profile.budget != null) && (
         <section className={styles.preferences} aria-label="Delivery preferences">
           <h3><Icon name="shield" /> Your preferences</h3>
-          {diet && <p>Diet <select aria-label="Diet for this order" value={profile.diet} disabled={busy} onChange={(event) => { onDiet(event.target.value); }}>
+          {diet && <p>Diet <select aria-label="Diet for this order" value={profile.diet} disabled={busy} onChange={(event) => { onPrefs({ diet: event.target.value }); }}>
             {Object.entries(diets).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></p>}
-          {!!profile.allergens?.length && <p>Allergens <strong>{profile.allergens.map((item) => item.replaceAll("_", " ")).join(", ")}</strong></p>}
+          {!!profile.allergens?.length && <p>Allergens <strong>{profile.allergens.map((item) => <button type="button" key={item} className={styles.secondary} disabled={busy} title="Remove allergy"
+            onClick={() => onPrefs({ allergens: profile.allergens?.filter((a) => a !== item) })}>{item.replaceAll("_", " ")} ×</button>)}</strong></p>}
           {profile.budget != null && <p>Budget <strong>{money.format(profile.budget)}</strong></p>}
         </section>
       )}
@@ -384,10 +385,10 @@ export default function Genie() {
     setCartError("");
   }
 
-  async function changeDiet(value: string) {
+  async function changePrefs(change: Partial<Profile>) {
     const response = await fetch("/api/profile", {
       method: "PUT", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
-      body: JSON.stringify({ diet: value }),
+      body: JSON.stringify(change),
     });
     if (!response.ok) return;
     setProfile(await response.json());
@@ -444,6 +445,8 @@ export default function Genie() {
     } catch (error) {
       setLines((current) => [...current, { id, who: "error", text: error instanceof Error ? error.message : "Chat failed.", steps }]);
       void refreshCart(token);
+      void fetch("/api/profile", { headers: { Authorization: "Bearer " + token } })
+        .then(async (r) => { if (r.ok) setProfile(await r.json()); }).catch(() => {});
     } finally {
       setLive({ draft: "", steps: [] });
       setBusy(false);
@@ -567,7 +570,7 @@ export default function Genie() {
         </main>
 
         {cartOpen && <button type="button" className={styles.backdrop} aria-label="Dismiss cart" onClick={() => setCartOpen(false)} />}
-        <CartPanel token={token} onDiet={(value) => { void changeDiet(value); }} cart={cart} cartError={cartError} profile={profile} signedIn={!!token} busy={busy}
+        <CartPanel token={token} onPrefs={(change) => { void changePrefs(change); }} cart={cart} cartError={cartError} profile={profile} signedIn={!!token} busy={busy}
           open={cartOpen} onClose={() => setCartOpen(false)} onRefresh={() => { void refreshCart(token); }}
           onReview={() => {
             setCartOpen(false);

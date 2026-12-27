@@ -76,6 +76,10 @@ export async function placeOrder(args: z.infer<typeof placeInput>, user: any) {
   if (order) {
     // The host's order ends the group and clears what members sent to it.
     await sql.transaction([
+      // Members of the group can track the order, but not cancel it.
+      sql`INSERT INTO order_viewers (order_id, user_id, code) SELECT ${order.id}, m.user_id, m.code FROM group_members m
+        JOIN group_carts g ON g.code = m.code WHERE g.host_id = ${user.id} AND m.user_id <> ${user.id} AND g.expires_at > now()
+        ON CONFLICT DO NOTHING`,
       sql`DELETE FROM cart_items WHERE user_id IN (SELECT m.user_id FROM group_members m
         JOIN group_carts g ON g.code = m.code WHERE g.host_id = ${user.id} AND g.expires_at > now())`,
       sql`UPDATE group_carts SET expires_at = now() WHERE host_id = ${user.id} AND expires_at > now()`,

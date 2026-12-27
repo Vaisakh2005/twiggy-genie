@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { neon } from "@neondatabase/serverless";
 import { verifyToken } from "../../../lib/auth";
-import { addToCart } from "../../../lib/cart";
+import { addToCart, viewCart } from "../../../lib/cart";
 
 const no = (error: string, status = 400) => Response.json({ error }, { status });
 
@@ -24,6 +24,8 @@ export async function POST(req: Request) {
   }
   const [group] = await sql`select * from group_carts where code = ${code} and expires_at > now()`;
   if (!group) {
+    const [seen] = await sql`select order_id from order_viewers where code = ${code} and user_id = ${user.id}`;
+    if (seen) return Response.json({ ordered: seen.order_id });
     await sql`insert into auth_fails (key) values (${key})`;
     return no("This group code is invalid, expired or already ordered.", 404);
   }
@@ -64,9 +66,17 @@ export async function POST(req: Request) {
   if (body?.action === "take") {
     if (!host) return no("Only the person who started the group can do this.", 403);
     // Restaurant and opening checks apply. Ordering still needs the usual "yes".
-    for (const i of items) {
-      const added: any = await addToCart({ dish_id: i.dish_id, quantity: Math.min(i.quantity, 20) } as any, user, true);
-      if (added.error) skipped.push(`${i.name}: ${added.error}`);
+    const mine = (await viewCart(user)).items;
+    for (const i of [...items]) {
+      const had = mine.find((m) => m.dish_id === i.dish_id)?.quantity ?? 0;
+      const added: any = await addToCart({ dish_id: i.dish_id, quantity: Math.min(had + i.quantity, 20) } as any, user, true);
+      if (added.error) { skipped.push(`${i.name}: ${added.error}`); continue; }
+      // Moved, not copied: clear it from the members so a sync cannot send it again.
+      await sql.transaction([
+        sql`delete from cart_items where dish_id = ${i.dish_id} and user_id in (select user_id from group_items where code = ${code} and dish_id = ${i.dish_id})`,
+        sql`delete from group_items where code = ${code} and dish_id = ${i.dish_id}`,
+      ]);
+      items.splice(items.indexOf(i), 1);
     }
   }
   return Response.json({ code, host, items, skipped });

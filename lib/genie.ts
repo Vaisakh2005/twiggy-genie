@@ -1,6 +1,8 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { namedPlace } from "./usual";
-import { saidAllergens } from "./allergy";
+import { neon } from "@neondatabase/serverless";
+import { removalAsked, saidAllergens } from "./allergy";
+import { verifyToken } from "./auth";
 
 const MODEL = process.env.GEMINI_MODEL ?? "gemini-3.5-flash-lite";
 const HIGH_VALUE = 2000;
@@ -70,6 +72,7 @@ type Pending =
   | { kind: "cancel"; args: Args }
   | { kind: "replace"; args: Args }
   | { kind: "allergy"; args: Args }
+  | { kind: "unallergy"; names: string[] }
   | { kind: "usual"; restaurant: string }
   | { kind: "choose"; args: Args; options: Dish[]; suggested?: string };
 type State = { user: string; contents: any[]; pending: Pending | null; menus: Record<string, Dish[]>; maxTotal?: number; noDessert?: boolean; allergens?: string[] };
@@ -259,6 +262,16 @@ async function gemini(
   throw new Error(failure);
 }
 
+// Only the chat server calls this, after the user's own "yes". No MCP tool can do it.
+async function removeAllergens(token: string, names: string[]) {
+  const auth = await verifyToken(undefined as unknown as Request, token);
+  if (!auth) throw new Error("Sign in again.");
+  const saved: string[] = (auth.extra.profile as any).allergens ?? [];
+  const left = saved.filter((a) => !names.includes(a.toLowerCase()));
+  const sql = neon(process.env.DATABASE_URL!);
+  await sql`UPDATE users SET allergens = ${left} WHERE id = ${auth.clientId}`;
+}
+
 export async function runGenie(opts: { url: string; token: string; message: string; state?: unknown; onStep?: (s: Step) => void }) {
   const { url, token, message } = opts;
   const started = Date.now();
@@ -274,7 +287,8 @@ export async function runGenie(opts: { url: string; token: string; message: stri
   state.contents.push({ role: "user", parts: [{ text: message }] });
 
   // Remembered for the rest of this chat, and enforced by the tools.
-  const heard = saidAllergens(message);
+  const removal = removalAsked(message);
+  const heard = removal ? [] : saidAllergens(message);
   if (heard.length) {
     state.allergens = [...new Set([...(state.allergens ?? []), ...heard])];
     state.menus = {}; // earlier menus were not filtered for this
@@ -411,8 +425,15 @@ export async function runGenie(opts: { url: string; token: string; message: stri
     return chooseText(options.map(({ id, name, price }) => ({ id, name, price })));
   };
 
+  if (removal) {
+    const names = removal === "all" ? filtered : removal.filter((a) => filtered.includes(a));
+    if (!names.length) return say("You have no such allergy saved, so there is nothing to remove.");
+    state.pending = { kind: "unallergy", names };
+    return say(`Remove ${names.join(", ").replaceAll("_", " ")} from your allergies? I will stop warning you about it. Reply "yes" to remove it, or "no".`);
+  }
+
   if (pending && NO.test(message)) {
-    const kept = { allergy: "I have not added it.", place: "I have not placed the order. Your items are still in the cart.", cancel: "I have not cancelled the order.", replace: "I have not changed your cart.", usual: "I have not changed your cart.", choose: "I have not added anything." };
+    const kept = { unallergy: "I have not changed your allergies.", allergy: "I have not added it.", place: "I have not placed the order. Your items are still in the cart.", cancel: "I have not cancelled the order.", replace: "I have not changed your cart.", usual: "I have not changed your cart.", choose: "I have not added anything." };
     return say(kept[pending.kind]);
   }
 
@@ -444,6 +465,12 @@ export async function runGenie(opts: { url: string; token: string; message: stri
   }
 
   if (pending && pending.kind !== "choose" && pending.kind !== "allergy" && (YES.test(message) || HAAN.test(message))) {
+    if (pending.kind === "unallergy") {
+      await removeAllergens(token, pending.names);
+      state.allergens = (state.allergens ?? []).filter((a) => !pending.names.includes(a));
+      state.menus = {};
+      return say(`Removed ${pending.names.join(", ").replaceAll("_", " ")} from your allergies.`);
+    }
     if (pending.kind === "usual") return say(await orderUsual(true, pending.restaurant));
     if (pending.kind === "replace") return say(await addThenPreview({ ...pending.args, replace_cart: true }));
     if (pending.kind === "cancel") {

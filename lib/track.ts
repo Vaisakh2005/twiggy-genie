@@ -19,14 +19,14 @@ async function advance(userId: string) {
       WHEN now() - placed_at < interval '15 minutes' THEN 'OUT_FOR_DELIVERY'
       ELSE 'DELIVERED'
     END
-    WHERE user_id = ${userId} AND status NOT IN ('CANCELLED', 'DELIVERED')`;
+    WHERE (user_id = ${userId} OR id IN (SELECT order_id FROM order_viewers WHERE user_id = ${userId})) AND status NOT IN ('CANCELLED', 'DELIVERED')`;
 }
 
 export async function trackOrder(args: z.infer<typeof trackInput>, user: any) {
   const sql = neon(process.env.DATABASE_URL!);
   await advance(user.id);
   const [order] = await sql`SELECT id, status, total, items, placed_at FROM orders
-    WHERE user_id = ${user.id}
+    WHERE (user_id = ${user.id} OR id IN (SELECT order_id FROM order_viewers WHERE user_id = ${user.id}))
       AND (${args.order_id ?? null}::uuid IS NULL OR id = ${args.order_id ?? null}::uuid)
     ORDER BY placed_at DESC LIMIT 1`;
   return order ?? { error: "Order not found" };

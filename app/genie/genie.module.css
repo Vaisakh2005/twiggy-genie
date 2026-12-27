@@ -439,3 +439,8 @@
 .authForm .allergens input { width: auto; min-height: 0; margin: 0; }
 .location input { border: 0; background: transparent; color: inherit; font: inherit; }
 @media (max-width: 700px) { .location { display: flex; } .location input { width: 84px; } }
+
+/* The page itself never scrolls; the chat and the side panel do. */
+.shell { position: fixed; inset: 0; height: auto; overflow: hidden; }
+.orderPanel { overflow-y: auto; min-height: 0; }
+.cartContent { flex: none; overflow: visible; }

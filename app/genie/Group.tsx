@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import Tracker from "./Tracker";
 import styles from "./genie.module.css";
 
 type View = { code: string; host: boolean; items: { dish_id: string; name: string; quantity: number }[]; skipped: string[] };
@@ -8,6 +9,7 @@ type View = { code: string; host: boolean; items: { dish_id: string; name: strin
 export default function Group({ token, onCart }: { token: string; onCart: () => void }) {
   const [view, setView] = useState<View>();
   const [note, setNote] = useState("");
+  const [ordered, setOrdered] = useState("");
   const [entry, setEntry] = useState("");
 
   async function call(action: string, code = view?.code) {
@@ -23,6 +25,8 @@ export default function Group({ token, onCart }: { token: string; onCart: () => 
       return setNote(data.error ?? "Group order failed.");
     }
     if (data.left) { setView(undefined); history.replaceState(null, "", location.pathname); return; }
+    if (data.ordered) { setView(undefined); setNote(""); return setOrdered(data.ordered); }
+    setOrdered("");
     setView(data);
     if (action === "sync") setNote(data.skipped[0] ?? "");
     history.replaceState(null, "", "?group=" + data.code);
@@ -48,6 +52,7 @@ export default function Group({ token, onCart }: { token: string; onCart: () => 
   return (
     <section className={styles.preferences} aria-label="Group order">
       <h3>Group order</h3>
+      {ordered && <><p>The host placed the order.</p><Tracker token={token} orderId={ordered} /></>}
       {!view ? (
         <>
           {button("Start group order", () => void call("create"))}
@@ -68,7 +73,7 @@ export default function Group({ token, onCart }: { token: string; onCart: () => 
             </>
           ) : (
             <>
-              <p>Add dishes as usual. They reach the host automatically, and only the host can order.</p>
+              <p>Add dishes as usual. They reach the host automatically and leave your cart when the host takes them. Only the host can order.</p>
               {button("Leave group", () => void call("leave"))}
             </>
           )}
