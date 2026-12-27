@@ -17,6 +17,16 @@ MCP client          -> /mcp ----------------> tools -> Postgres
 
 Data: 120 restaurants and 3000 dishes from the provided dataset.
 
+## Features beyond the core flow
+
+- Replies stream, with a readable trace of each tool call.
+- "Order my usual", or your usual from a named restaurant, based on past orders.
+- Order status updates in the chat without a refresh.
+- Voice input and read-aloud (browser support varies; checked in Brave).
+- English by default, Hinglish when you write in Hinglish.
+- Suggestions based on time of day and weather.
+- Group orders with a join code. The host picks the restaurant and places the order; diet, allergies and budget are per person.
+
 ## MCP tools
 
 `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`
@@ -24,6 +34,7 @@ Data: 120 restaurants and 3000 dishes from the provided dataset.
 ## Guardrails (enforced in code)
 
 - Diet and allergens are checked when adding to the cart, previewing and placing.
+- In the web chat, an allergen dish gets a warning and is added only if the user confirms. MCP clients are blocked.
 - An order needs a server-side confirmation tied to the user and the cart. It expires and works once.
 - If the cart changes after a preview, the order is previewed again.
 - Orders above Rs 2000 need a second yes.
@@ -42,14 +53,14 @@ curl -X POST https://twiggy-genie-five-khaki.vercel.app/api/eval/token -H "Conte
 
 1. `npm install`
 2. Create `.env.local` with `DATABASE_URL`, `GEMINI_API_KEY` and `GENIE_APP_SECRET`.
-3. Apply `db/schema.sql` to the database, then load the data with `db/seed.mjs`.
+3. Apply `db/schema.sql` to the database, then load the data with `db/seed.mjs`. Then run `db/security.mjs`, `db/allergy.mjs`, `db/track.mjs` and `db/shares.mjs`.
 4. `npm run dev` and open http://localhost:3000
 
 The eval script is `evals/run.mjs`.
 
 ## Eval results
 
-40 intents. Recorded on 25 Dec 2026 (daytime run), before the no-dessert reply fix.
+40 intents. Recorded on 25 Dec 2026 (daytime run), before the no-dessert reply fix and the extra features above. The eval has not been rerun since.
 Raw files: `evals/results-25dec-day.json` and `.md`
 
 | Metric | Result |
