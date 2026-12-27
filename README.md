@@ -86,3 +86,7 @@ IDs 20 and 34 ("a dessert under 150") fail in the recorded run. The dataset has 
 - Replies can be slow (p95 36.7 s in the recorded run).
 - Some dish options look identical in the chat list.
 - Orders above Rs 2000 cannot be placed through an outside MCP client, because the second yes has to come from the user in Twiggy's own chat.
+
+## AI usage
+
+I used ChatGPT for frontend design, code review, evaluation analysis, and documentation. Gemini powers Twiggy Genie’s chat and tool selection.
